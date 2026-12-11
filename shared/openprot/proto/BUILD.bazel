@@ -92,6 +92,36 @@ tlv_codegen(
 )
 
 proto_library(
+    name = "imgdesc_proto",
+    srcs = ["imgdesc.proto"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":crypto_proto",
+        ":identity_proto",
+        "//shared/tlv:options_proto",
+    ],
+)
+
+rust_proto_library(
+    name = "imgdesc_rust_proto",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [":imgdesc_proto"],
+)
+
+tlv_codegen(
+    name = "imgdesc_tlv",
+    src = "imgdesc_tlv.rs",
+    file_prefix = "//shared/tlv:apache2_header.txt",
+    proto = ":imgdesc_proto",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":crypto_tlv",
+        ":identity_tlv",
+    ],
+)
+
+proto_library(
     name = "key_rotation_proto",
     srcs = ["key_rotation.proto"],
     visibility = ["//visibility:public"],
@@ -132,6 +162,7 @@ rust_library(
         ":chipid_tlv",
         ":crypto_tlv",
         ":identity_tlv",
+        ":imgdesc_tlv",
         ":key_rotation_tlv",
         "//shared/tlv",
         "//third_party:zerocopy",
@@ -145,6 +176,7 @@ rust_test(
         ":chipid_rust_proto",
         ":crypto_rust_proto",
         ":identity_rust_proto",
+        ":imgdesc_rust_proto",
         ":key_rotation_rust_proto",
         "//shared/tlv:proto_conv",
         "@protobuf//rust:protobuf",
