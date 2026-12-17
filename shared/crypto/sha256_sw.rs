@@ -49,7 +49,7 @@ impl Sha256 {
     pub fn update(&mut self, data: &[u8]) {
         let mut i = (self.count as usize) % BLOCK_SIZE_BYTES;
 
-        self.count += data.len() as u64;
+        self.count = self.count.wrapping_add(data.len() as u64);
 
         let mut src_index = 0;
         while src_index < data.len() {
@@ -92,7 +92,7 @@ impl Sha256 {
     }
 
     fn finalize_block(&mut self) {
-        let bit_count: u64 = self.count * 8;
+        let bit_count: u64 = self.count.wrapping_mul(8);
 
         // Write byte indicating end of message
         self.update(&[0x80]);
@@ -117,7 +117,9 @@ impl Sha256 {
             block_bytes[t] = 0;
             t += 1;
         }
-        self.count += (BLOCK_SIZE_BYTES - bytes_in_block) as u64;
+        self.count = self
+            .count
+            .wrapping_add((BLOCK_SIZE_BYTES - bytes_in_block) as u64);
     }
 
     fn transform(&mut self) {
