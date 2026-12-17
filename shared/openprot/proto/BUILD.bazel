@@ -92,6 +92,30 @@ tlv_codegen(
 )
 
 proto_library(
+    name = "imgdesc_proto",
+    srcs = ["imgdesc.proto"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":crypto_proto",
+        ":identity_proto",
+        "//shared/tlv:options_proto",
+    ],
+)
+
+rust_proto_library(
+    name = "imgdesc_rust_proto",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [":imgdesc_proto"],
+)
+
+tlv_proto_descriptor(
+    name = "imgdesc_descriptor",
+    proto = ":imgdesc_proto",
+    visibility = ["//visibility:public"],
+)
+
+proto_library(
     name = "key_rotation_proto",
     srcs = ["key_rotation.proto"],
     visibility = ["//visibility:public"],
