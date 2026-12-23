@@ -20,6 +20,8 @@
 pub mod validator;
 
 use crypto_tlv::KeyDomain;
+use imgdesc_tlv::ImageDescriptor;
+use openprot_tlv::TlvItem;
 
 pub use validator::MAX_UNKNOWN_CHILDREN;
 pub use validator::cast_exact_leaf;
@@ -27,8 +29,12 @@ pub use validator::check_header_allow_padding;
 pub use validator::check_header_no_padding;
 pub use validator::extract_ascii_name;
 pub use validator::for_each_child_exact;
+pub use validator::parse_and_validate_imgd;
+pub use validator::parse_and_validate_imgd_with_options;
 pub use validator::parse_and_validate_sigc;
 pub use validator::parse_single_root;
+pub use validator::validate_imgd_structure;
+pub use validator::validate_imgd_structure_with_options;
 pub use validator::validate_meas_item;
 pub use validator::validate_pkey_item;
 pub use validator::validate_sigc_structure;
@@ -38,6 +44,12 @@ pub use validator::validate_vers_item_with_options;
 
 /// Maximum number of unknown forward-compatible child TLVs permitted inside a `SIGC` container.
 pub const MAX_UNKNOWN_SIGC_CHILDREN: usize = 64;
+
+/// Fixed 16-byte identifier for a primary `ImageDescriptor` (`"ImageDescriptor\0"`).
+pub const IMG_DESCRIPTOR_MAGIC: &[u8; 16] = b"ImageDescriptor\0";
+
+/// Fixed 16-byte identifier for a subordinate `ImageDescriptor` (`"SubImgDescriptor"`).
+pub const SUB_IMG_DESCRIPTOR_MAGIC: &[u8; 16] = b"SubImgDescriptor";
 
 /// Earl Grey target firmware `IMGD` buffer budget (`2 KiB`, or `512` 32-bit words).
 ///
@@ -312,6 +324,41 @@ impl core::fmt::Display for ValidationError {
 #[cfg(any(feature = "display", not(target_os = "none")))]
 impl core::error::Error for ValidationError {}
 
+/// Structure-validating trait: checks TLV wire framing, canonical section grouping,
+/// region bounds, configurable sector alignment, pairwise non-overlap, descriptor containment,
+/// and 1-to-1 `MEAS` group mappings.
+///
+/// Functions in this crate accept `?Sized` bounds for host ergonomics, while `#![no_std]`
+/// firmware callers must use monomorphized static dispatch rather than trait objects.
+///
+/// # Implementors
+/// - Host tooling (`tlvtool`): `HostStructureValidator`
+/// - Earl Grey target firmware: `EarlgreyStructureValidator`
+pub trait StructureValidator {
+    /// Returns configurable alignment, IMGD size, bounds, and ASCII(Z) options.
+    fn validation_options(&self) -> ValidationOptions {
+        ValidationOptions::default()
+    }
+    /// Validates a parsed IMGD against self.validation_options() and optional IMGC size.
+    #[inline]
+    fn validate_descriptor(
+        &self,
+        imgd: &TlvItem<'_, ImageDescriptor>,
+        imgc_total_len: Option<u32>,
+    ) -> Result<(), ValidationError> {
+        validate_imgd_structure_with_options(imgd, &self.validation_options(), imgc_total_len)
+    }
+    /// Parses raw IMGD bytes (enforcing single-root framing) and validates the IMGD.
+    #[inline]
+    fn parse_and_validate_descriptor<'a>(
+        &self,
+        bytes: &'a [u8],
+        imgc_total_len: Option<u32>,
+    ) -> Result<TlvItem<'a, ImageDescriptor>, ValidationError> {
+        parse_and_validate_imgd_with_options(bytes, &self.validation_options(), imgc_total_len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,15 +372,119 @@ mod tests {
     use crypto_tlv::Sha2_256Digest;
     use crypto_tlv::Signature;
     use crypto_tlv::SignatureContainer;
+    use identity_tlv::ImageFamily;
+    use identity_tlv::ImageVendor;
     use imgdesc_tlv::ImageDomain;
+    use imgdesc_tlv::ImageVersion;
     use imgdesc_tlv::Measurement;
     use imgdesc_tlv::PayloadVersion;
     use imgdesc_tlv::Region;
+    use imgdesc_tlv::RegionFlags;
+    use imgdesc_tlv::Timestamp;
+    use openprot_sha256_sw::sha256;
     use openprot_tlv::TlvAny;
     use openprot_tlv::TlvBuilder;
     use openprot_tlv::TlvData;
     use openprot_tlv::TlvObject;
+    use zerocopy::FromBytes;
     use zerocopy::IntoBytes;
+
+    const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
+
+    struct TestValidator {
+        expected_offset: Option<u32>,
+        flash_size: Option<u32>,
+    }
+
+    fn test_opts_4k(expected_offset: Option<u32>, flash_size: Option<u32>) -> ValidationOptions {
+        ValidationOptions {
+            expected_descriptor_offset: expected_offset,
+            flash_size,
+            max_imgd_bytes: None,
+            descriptor_alignment: 0x1000,
+            region_alignment: 0x1000,
+            write_protect_alignment: 0x1000,
+            require_ascii_names: true,
+            allow_sub_image_descriptor: false,
+        }
+    }
+
+    impl StructureValidator for TestValidator {
+        fn validation_options(&self) -> ValidationOptions {
+            test_opts_4k(self.expected_offset, self.flash_size)
+        }
+    }
+
+    fn build_valid_imgd<'a>(buf: &'a mut [u32], flash: &[u8]) -> &'a [u8] {
+        let g1_digest = sha256(&flash[0x0000..0x2000]);
+        let g2_digest = sha256(&flash[0x4000..0x5000]);
+
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x2000;
+
+        b.add_in::<PayloadVersion, _>(|vers, vb| {
+            vers.security_version = 1;
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            vers.image_timestamp = Timestamp { lo: 100, hi: 0 };
+            let _ = vb.add_with_ext::<ImageVersion>(b"1.0.0")?;
+            Ok(())
+        })
+        .unwrap();
+
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"RO_BOOT\0",
+            offset: 0x0000,
+            size: 0x2000,
+            measurement_group: 1,
+            version: 1,
+            flags: RegionFlags::new()
+                .with_measure(true)
+                .with_write_protect(true),
+        };
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"IMGDESC\0",
+            offset: 0x2000,
+            size: 0x2000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new().with_write_protect(true),
+        };
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"DEFERRED",
+            offset: 0x4000,
+            size: 0x1000,
+            measurement_group: 2,
+            version: 1,
+            flags: RegionFlags::new()
+                .with_measure(true)
+                .with_measure_deferred(true),
+        };
+
+        b.add_in::<Measurement, _>(|meas, mb| {
+            meas.measurement_group = 1;
+            let sh22 = mb.add::<Sha2_256Digest>()?;
+            sh22.data.as_mut_bytes().copy_from_slice(&g1_digest);
+            Ok(())
+        })
+        .unwrap();
+
+        b.add_in::<Measurement, _>(|meas, mb| {
+            meas.measurement_group = 2;
+            let sh22 = mb.add::<Sha2_256Digest>()?;
+            sh22.data.as_mut_bytes().copy_from_slice(&g2_digest);
+            Ok(())
+        })
+        .unwrap();
+
+        b.finish().into_bytes(buf).unwrap()
+    }
 
     #[test]
     fn test_tlv_framing_and_truncation_attacks() {
@@ -549,6 +700,827 @@ mod tests {
         assert_eq!(
             parse_and_validate_sigc(order_bytes).err(),
             Some(ValidationError::MalformedSignatureContainer)
+        );
+    }
+
+    #[test]
+    fn test_section_ordering_and_region_invariants() {
+        // Out-of-order sub-TLVs inside IMGD (MEAS before REGN):
+        let mut buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        b.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        b.add_in::<Measurement, _>(|meas, mb| {
+            meas.measurement_group = 1;
+            let _ = mb.add::<Sha2_256Digest>()?;
+            Ok(())
+        })
+        .unwrap();
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"RO_BOOT\0",
+            offset: 0x0000,
+            size: 0x2000,
+            measurement_group: 1,
+            version: 1,
+            flags: RegionFlags::new().with_measure(true),
+        };
+        let bytes = b.finish().into_bytes(&buf).unwrap();
+        let data = TlvData::overlay_bytes(bytes).unwrap();
+        let item = data.iter::<ImageDescriptor>().next().unwrap();
+        assert_eq!(
+            validate_imgd_structure(&item, None, None, None),
+            Err(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // Unknown TLV interleaved between two REGNs inside IMGD must be rejected:
+        let mut interleave_buf = [0u32; 256];
+        let (imgd_il, mut bil) = TlvBuilder::new::<ImageDescriptor>(&mut interleave_buf).unwrap();
+        imgd_il.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd_il.descriptor_offset = 0x1_0000;
+        bil.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *bil.add::<Region>().unwrap() = Region {
+            name: *b"RO_BOOT\0",
+            offset: 0x0000,
+            size: 0x1000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+        let partial_bytes = bil.finish().into_bytes(&interleave_buf).unwrap();
+        let mut raw_il = [0u32; 64];
+        let partial_words = <[u32]>::ref_from_bytes(partial_bytes).unwrap();
+        raw_il[..partial_words.len()].copy_from_slice(partial_words);
+        let extra_tail = [
+            u32::from_le_bytes(*b"UNKN"),
+            1,
+            0,
+            Region::TAG,
+            7,
+            u32::from_le_bytes(*b"IMG_"),
+            u32::from_le_bytes(*b"DESC"),
+            0x1_0000,
+            0x1000,
+            0,
+            1,
+            0,
+        ];
+        raw_il[partial_words.len()..partial_words.len() + extra_tail.len()]
+            .copy_from_slice(&extra_tail);
+        raw_il[1] += extra_tail.len() as u32;
+        let total_il_words = partial_words.len() + extra_tail.len();
+        assert_eq!(
+            parse_and_validate_imgd(raw_il[..total_il_words].as_bytes(), None, None, None).err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // Unaligned region (not 4 KiB aligned):
+        let mut buf2 = [0u32; 256];
+        let (imgd2, mut b2) = TlvBuilder::new::<ImageDescriptor>(&mut buf2).unwrap();
+        imgd2.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd2.descriptor_offset = 0x1_0000;
+        b2.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor {
+                name: *b"OPENPROT", // full 8-byte string without NUL!
+            };
+            vers.image_family = ImageFamily {
+                name: *b"BOOTLOAD", // full 8-byte string without NUL!
+            };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *b2.add::<Region>().unwrap() = Region {
+            name: *b"UNALIGND",
+            offset: 0x0100, // not 4096-aligned!
+            size: 0x1000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+        let bytes2 = b2.finish().into_bytes(&buf2).unwrap();
+        let data2 = TlvData::overlay_bytes(bytes2).unwrap();
+        let item2 = data2.iter::<ImageDescriptor>().next().unwrap();
+        assert_eq!(
+            validate_imgd_structure(&item2, None, None, None),
+            Err(ValidationError::UnalignedRegion { index: 0 })
+        );
+
+        // Overlapping regions:
+        let mut buf3 = [0u32; 256];
+        let (imgd3, mut b3) = TlvBuilder::new::<ImageDescriptor>(&mut buf3).unwrap();
+        imgd3.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd3.descriptor_offset = 0x1_0000;
+        b3.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor { name: *b"OPENPROT" };
+            vers.image_family = ImageFamily { name: *b"BOOTLOAD" };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *b3.add::<Region>().unwrap() = Region {
+            name: *b"IMGDESC\0",
+            offset: 0x1_0000,
+            size: 0x2000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+        *b3.add::<Region>().unwrap() = Region {
+            name: *b"OVERLAP\0",
+            offset: 0x1_1000,
+            size: 0x1000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+        let bytes3 = b3.finish().into_bytes(&buf3).unwrap();
+        let data3 = TlvData::overlay_bytes(bytes3).unwrap();
+        let item3 = data3.iter::<ImageDescriptor>().next().unwrap();
+        assert_eq!(
+            validate_imgd_structure(&item3, None, None, None),
+            Err(ValidationError::RegionOverlap {
+                index_a: 0,
+                index_b: 1
+            })
+        );
+
+        // Valid RegionFlags bits 3..=6 (persistent, mailbox, rot_private, subregion) accepted,
+        // while reserved bit 7 is rejected:
+        let mut buf4 = [0u32; 256];
+        let (imgd4, mut b4) = TlvBuilder::new::<ImageDescriptor>(&mut buf4).unwrap();
+        imgd4.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd4.descriptor_offset = 0x1_0000;
+        b4.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor { name: *b"OPENPROT" };
+            vers.image_family = ImageFamily { name: *b"BOOTLOAD" };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *b4.add::<Region>().unwrap() = Region {
+            name: *b"IMGDESC\0",
+            offset: 0x1_0000,
+            size: 0x1_0000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new()
+                .with_write_protect(true)
+                .with_mailbox(true)
+                .with_rot_private(true)
+                .with_subregion(true),
+        };
+        *b4.add::<Region>().unwrap() = Region {
+            name: *b"PERSIST\0",
+            offset: 0x2_0000,
+            size: 0x1_0000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new()
+                .with_write_protect(true)
+                .with_persistent(true)
+                .with_mailbox(true)
+                .with_rot_private(true)
+                .with_subregion(true),
+        };
+        let bytes4 = b4.finish().into_bytes(&buf4).unwrap();
+        let data4 = TlvData::overlay_bytes(bytes4).unwrap();
+        let item4 = data4.iter::<ImageDescriptor>().next().unwrap();
+        assert_eq!(validate_imgd_structure(&item4, None, None, None), Ok(()));
+
+        let mut bad_flags_bytes = [0u8; 256];
+        bad_flags_bytes[..bytes4.len()].copy_from_slice(bytes4);
+        // Flip bit 7 (reserved bit) of the Region.flags word (the last 4 bytes of the IMGD):
+        let flags_byte_idx = bytes4.len() - 4;
+        bad_flags_bytes[flags_byte_idx] |= 0x80;
+        let bad_data4 = TlvData::overlay_bytes(&bad_flags_bytes[..bytes4.len()]).unwrap();
+        let bad_item4 = bad_data4.iter::<ImageDescriptor>().next().unwrap();
+        assert_eq!(
+            validate_imgd_structure(&bad_item4, None, None, None),
+            Err(ValidationError::NonZeroReservedOrFlags)
+        );
+    }
+
+    #[test]
+    fn test_persistent_measured_region_rejected() {
+        let mut buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        b.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"NVRAM\0\0\0",
+            offset: 0x0000,
+            size: 0x1000,
+            measurement_group: 1,
+            version: 1,
+            flags: RegionFlags::new().with_persistent(true).with_measure(true),
+        };
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"IMGDESC\0",
+            offset: 0x1_0000,
+            size: 0x1000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+        let bytes = b.finish().into_bytes(&buf).unwrap();
+        let data = TlvData::overlay_bytes(bytes).unwrap();
+        let item = data.iter::<ImageDescriptor>().next().unwrap();
+        assert_eq!(
+            validate_imgd_structure(&item, None, None, None),
+            Err(ValidationError::PersistentRegionCannotBeMeasured { index: 0 })
+        );
+    }
+
+    #[test]
+    fn test_configurable_validation_options_alignment_ascii_and_imgd_size() {
+        // 1. Default 64 KiB alignment rejects 0x2000 primary descriptor_offset and 0x1000 write_protect:
+        let mut flash = [0xAAu8; 0x5000];
+        flash[0x0000..0x2000].fill(0x11);
+        flash[0x4000..0x5000].fill(0x22);
+        let mut small_buf = [0u32; 256];
+        let small_imgd = build_valid_imgd(&mut small_buf, &flash);
+        assert_eq!(
+            parse_and_validate_imgd(small_imgd, Some(0x2000), Some(0x5000), None).err(),
+            Some(ValidationError::DescriptorRegionMissingOrInvalid)
+        );
+        // Adjusted 4 KiB alignment accepts it:
+        let opts_4k = test_opts_4k(Some(0x2000), Some(0x5000));
+        parse_and_validate_imgd_with_options(small_imgd, &opts_4k, None).unwrap();
+
+        // Non-power-of-two or < 4 alignments (0, 2, 3, 12, 0x3000) are always rejected,
+        // even when a specific branch (such as write_protect) is not exercised:
+        for bad_align in [0u32, 2, 3, 12, 0x3000] {
+            let mut bad_desc = opts_4k;
+            bad_desc.descriptor_alignment = bad_align;
+            assert_eq!(
+                parse_and_validate_imgd_with_options(small_imgd, &bad_desc, None).err(),
+                Some(ValidationError::InvalidValidationOptions)
+            );
+
+            let mut bad_reg = opts_4k;
+            bad_reg.region_alignment = bad_align;
+            assert_eq!(
+                parse_and_validate_imgd_with_options(small_imgd, &bad_reg, None).err(),
+                Some(ValidationError::InvalidValidationOptions)
+            );
+
+            let mut bad_wp = opts_4k;
+            bad_wp.write_protect_alignment = bad_align;
+            assert_eq!(
+                parse_and_validate_imgd_with_options(small_imgd, &bad_wp, None).err(),
+                Some(ValidationError::InvalidValidationOptions)
+            );
+        }
+
+        // 2. IMGD > 2 KiB (two embedded ML44 subordinate public keys = ~2,900 bytes):
+        let mut large_buf = [0u32; 1024];
+        let (imgd_lg, mut blg) = TlvBuilder::new::<ImageDescriptor>(&mut large_buf).unwrap();
+        imgd_lg.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd_lg.descriptor_offset = 0x1_0000;
+        blg.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor {
+                name: [0x80, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00],
+            };
+            vers.image_family = ImageFamily {
+                name: [0xE6, 0x97, 0xA5, 0xE6, 0x9C, 0xAC, 0x00, 0x00],
+            };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *blg.add::<Region>().unwrap() = Region {
+            name: [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00],
+            offset: 0x1_0000,
+            size: 0x1_0000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new().with_write_protect(true),
+        };
+        for _ in 0..2 {
+            blg.add_in::<PublicKey, _>(|pkey, pb| {
+                pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+                let k = pb.add::<MlDsa44PublicMaterial>()?;
+                k.mldsa = [0x42u8; MLDSA44_PUBLIC_KEY_BYTES];
+                Ok(())
+            })
+            .unwrap();
+        }
+        let large_bytes = blg.finish().into_bytes(&large_buf).unwrap();
+        assert!(large_bytes.len() > MAX_FIRMWARE_IMGD_SIZE_BYTES);
+
+        // Default require_ascii_names = true rejects non-ASCII vendor/family/region names:
+        assert_eq!(
+            parse_and_validate_imgd(large_bytes, Some(0x1_0000), None, None).err(),
+            Some(ValidationError::InvalidAsciiString)
+        );
+
+        // Relaxing require_ascii_names accepts both > 2 KiB IMGD and non-ASCII 8-byte names:
+        let relaxed_opts = ValidationOptions {
+            require_ascii_names: false,
+            ..ValidationOptions::default().with_offsets(Some(0x1_0000), None)
+        };
+        parse_and_validate_imgd_with_options(large_bytes, &relaxed_opts, None).unwrap();
+
+        // Earl Grey 2 KiB cap rejects the > 2 KiB IMGD even when non-ASCII names are allowed:
+        let earlgrey_non_ascii = ValidationOptions {
+            require_ascii_names: false,
+            ..ValidationOptions::earlgrey().with_offsets(Some(0x1_0000), None)
+        };
+        assert_eq!(
+            parse_and_validate_imgd_with_options(large_bytes, &earlgrey_non_ascii, None).err(),
+            Some(ValidationError::DescriptorTooLarge)
+        );
+    }
+
+    #[test]
+    fn test_parse_and_validate_descriptor_helpers() {
+        let mut flash = [0xAAu8; 0x5000];
+        flash[0x0000..0x2000].fill(0x11);
+        flash[0x4000..0x5000].fill(0x22);
+
+        let mut imgd_buf = [0u32; 256];
+        let imgd_bytes = build_valid_imgd(&mut imgd_buf, &flash);
+
+        // StructureValidator::parse_and_validate_descriptor happy path & rejections:
+        let validator = TestValidator {
+            expected_offset: Some(0x2000),
+            flash_size: Some(0x5000),
+        };
+        let parsed_imgd = validator
+            .parse_and_validate_descriptor(imgd_bytes, Some(0x1000))
+            .unwrap();
+        assert_eq!(parsed_imgd.data.descriptor_offset, 0x2000);
+        validator
+            .validate_descriptor(&parsed_imgd, Some(0x1000))
+            .unwrap();
+
+        // Wrong expected_descriptor_offset is rejected:
+        let wrong_off_validator = TestValidator {
+            expected_offset: Some(0x1000),
+            flash_size: Some(0x5000),
+        };
+        assert_eq!(
+            wrong_off_validator
+                .parse_and_validate_descriptor(imgd_bytes, None)
+                .err(),
+            Some(ValidationError::DescriptorOffsetMismatch { actual: 0x2000 })
+        );
+
+        // Trailing bytes after IMGD violate single-root framing:
+        let mut padded_imgd = [0u8; 512];
+        padded_imgd[..imgd_bytes.len()].copy_from_slice(imgd_bytes);
+        assert_eq!(
+            validator
+                .parse_and_validate_descriptor(&padded_imgd[..imgd_bytes.len() + 4], None)
+                .err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+    }
+
+    #[test]
+    fn test_region_layout_flags_and_measurement_group_invariants() {
+        let make_imgd =
+            |buf: &mut [u32], desc_offset: u32, regions: &[Region], meas_groups: &[u32]| -> usize {
+                let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(buf).unwrap();
+                imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+                imgd.descriptor_offset = desc_offset;
+                b.add_in::<PayloadVersion, _>(|vers, _| {
+                    vers.security_version = 1;
+                    vers.image_vendor = ImageVendor {
+                        name: *b"GOOGLE\0\0",
+                    };
+                    vers.image_family = ImageFamily {
+                        name: *b"FAM1\0\0\0\0",
+                    };
+                    vers.image_domain = ImageDomain::PROD;
+                    Ok(())
+                })
+                .unwrap();
+                for r in regions {
+                    *b.add::<Region>().unwrap() = *r;
+                }
+                for &g in meas_groups {
+                    b.add_in::<Measurement, _>(|m, mb| {
+                        m.measurement_group = g;
+                        let _ = mb.add::<Sha2_256Digest>()?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                b.finish().into_bytes(buf).unwrap().len()
+            };
+
+        let opts = test_opts_4k(Some(0x2000), Some(0x8000));
+        let desc_reg = Region {
+            name: *b"IMGDESC\0",
+            offset: 0x2000,
+            size: 0x1000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+
+        // 1. u32::MAX offset + size overflow rejected:
+        let mut buf = [0u32; 256];
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"OVF\0\0\0\0\0",
+                    offset: 0xFFFF_F000,
+                    size: 0x2000,
+                    measurement_group: 0,
+                    version: 1,
+                    flags: RegionFlags::new(),
+                },
+                desc_reg,
+            ],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::RegionOutOfBounds { index: 0 })
+        );
+
+        // 2. Region exceeds flash_size:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                desc_reg,
+                Region {
+                    name: *b"OOB\0\0\0\0\0",
+                    offset: 0x7000,
+                    size: 0x2000,
+                    measurement_group: 0,
+                    version: 1,
+                    flags: RegionFlags::new(),
+                },
+            ],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::RegionOutOfBounds { index: 1 })
+        );
+
+        // 3. Zero-size region rejected:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"ZERO\0\0\0\0",
+                    offset: 0x0000,
+                    size: 0,
+                    measurement_group: 0,
+                    version: 1,
+                    flags: RegionFlags::new(),
+                },
+                desc_reg,
+            ],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::RegionOutOfBounds { index: 0 })
+        );
+
+        // 4. Unsorted REGN list with overlapping non-adjacent regions rejected:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"HIGH\0\0\0\0",
+                    offset: 0x5000,
+                    size: 0x2000,
+                    measurement_group: 0,
+                    version: 1,
+                    flags: RegionFlags::new(),
+                },
+                desc_reg,
+                Region {
+                    name: *b"MID\0\0\0\0\0",
+                    offset: 0x4000,
+                    size: 0x2000,
+                    measurement_group: 0,
+                    version: 1,
+                    flags: RegionFlags::new(),
+                },
+            ],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::RegionOverlap {
+                index_a: 0,
+                index_b: 2,
+            })
+        );
+
+        // 5a. Missing descriptor REGN:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[Region {
+                name: *b"CODE\0\0\0\0",
+                offset: 0x0000,
+                size: 0x1000,
+                measurement_group: 0,
+                version: 1,
+                flags: RegionFlags::new(),
+            }],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::DescriptorRegionMissingOrInvalid)
+        );
+
+        // 5b. Descriptor spilling past REGN.size (imgc_total_len > desc_reg.size):
+        let len = make_imgd(&mut buf, 0x2000, &[desc_reg], &[]);
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, Some(0x1004)).err(),
+            Some(ValidationError::DescriptorRegionMissingOrInvalid)
+        );
+
+        // 5c. Descriptor REGN with measure = true rejected:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[Region {
+                name: *b"IMGDESC\0",
+                offset: 0x2000,
+                size: 0x1000,
+                measurement_group: 1,
+                version: 1,
+                flags: RegionFlags::new().with_measure(true),
+            }],
+            &[1],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::DescriptorRegionMissingOrInvalid)
+        );
+
+        // 6a. Flag invariant: measure_deferred && !measure:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"BADDEF\0\0",
+                    offset: 0x0000,
+                    size: 0x1000,
+                    measurement_group: 0,
+                    version: 1,
+                    flags: RegionFlags::new().with_measure_deferred(true),
+                },
+                desc_reg,
+            ],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::DeferredWithoutMeasure { index: 0 })
+        );
+
+        // 6b. Flag invariant: !measure && measurement_group != 0:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"BADGRP\0\0",
+                    offset: 0x0000,
+                    size: 0x1000,
+                    measurement_group: 3,
+                    version: 1,
+                    flags: RegionFlags::new(),
+                },
+                desc_reg,
+            ],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::UnmeasuredRegionHasNonZeroGroup { index: 0 })
+        );
+
+        // 6c. Flag invariant: InconsistentDeferredFlagInGroup:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"G1_IMM\0\0",
+                    offset: 0x0000,
+                    size: 0x1000,
+                    measurement_group: 1,
+                    version: 1,
+                    flags: RegionFlags::new().with_measure(true),
+                },
+                desc_reg,
+                Region {
+                    name: *b"G1_DEF\0\0",
+                    offset: 0x3000,
+                    size: 0x1000,
+                    measurement_group: 1,
+                    version: 1,
+                    flags: RegionFlags::new()
+                        .with_measure(true)
+                        .with_measure_deferred(true),
+                },
+            ],
+            &[1],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::InconsistentDeferredFlagInGroup { group: 1 })
+        );
+
+        // 7a. Orphan MEAS group (no matching REGN):
+        let len = make_imgd(&mut buf, 0x2000, &[desc_reg], &[9]);
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::MeasurementGroupMismatch { group: 9 })
+        );
+
+        // 7b. Missing MEAS for measured group:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"MEAS1\0\0\0",
+                    offset: 0x0000,
+                    size: 0x1000,
+                    measurement_group: 1,
+                    version: 1,
+                    flags: RegionFlags::new().with_measure(true),
+                },
+                desc_reg,
+            ],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::MeasurementGroupMismatch { group: 1 })
+        );
+
+        // 7c. Duplicate MEAS for same group:
+        let len = make_imgd(
+            &mut buf,
+            0x2000,
+            &[
+                Region {
+                    name: *b"MEAS1\0\0\0",
+                    offset: 0x0000,
+                    size: 0x1000,
+                    measurement_group: 1,
+                    version: 1,
+                    flags: RegionFlags::new().with_measure(true),
+                },
+                desc_reg,
+            ],
+            &[1, 1],
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&buf.as_bytes()[..len], &opts, None).err(),
+            Some(ValidationError::DuplicateMeasurementGroup { group: 1 })
+        );
+    }
+
+    #[test]
+    fn test_sub_img_descriptor_rejected_by_default_and_persistent_descriptor_rejected() {
+        // SubImgDescriptor must be rejected by default() and earlgrey(), and accepted
+        // only when allow_sub_image_descriptor = true.
+        let mut sub_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut sub_buf).unwrap();
+        imgd.identifier = *SUB_IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        b.add_in::<PayloadVersion, _>(|vers, vb| {
+            vers.security_version = 1;
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            vers.image_timestamp = Timestamp { lo: 1, hi: 0 };
+            let _ = vb.add_with_ext::<ImageVersion>(b"1.0.0")?;
+            Ok(())
+        })
+        .unwrap();
+        b.add_in::<Region, _>(|r, _| {
+            r.name = *b"SUBDESC\0";
+            r.offset = 0x1_0000;
+            r.size = 0x1_0000;
+            r.measurement_group = 0;
+            r.version = 1;
+            r.flags = RegionFlags::new();
+            Ok(())
+        })
+        .unwrap();
+        let sub_bytes = b.finish().into_bytes(&sub_buf).unwrap();
+
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                sub_bytes,
+                &ValidationOptions::default().with_offsets(Some(0x1_0000), None),
+                None,
+            )
+            .err(),
+            Some(ValidationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                sub_bytes,
+                &ValidationOptions::earlgrey().with_offsets(Some(0x1_0000), None),
+                None,
+            )
+            .err(),
+            Some(ValidationError::InvalidIdentifier)
+        );
+        let allow_sub = ValidationOptions {
+            allow_sub_image_descriptor: true,
+            ..ValidationOptions::default().with_offsets(Some(0x1_0000), None)
+        };
+        assert!(parse_and_validate_imgd_with_options(sub_bytes, &allow_sub, None).is_ok());
+
+        // Descriptor-covering region must not have persistent = true.
+        let mut pers_buf = [0u32; 256];
+        let (imgd, mut pb) = TlvBuilder::new::<ImageDescriptor>(&mut pers_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        pb.add_in::<PayloadVersion, _>(|vers, vb| {
+            vers.security_version = 1;
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            vers.image_timestamp = Timestamp { lo: 1, hi: 0 };
+            let _ = vb.add_with_ext::<ImageVersion>(b"1.0.0")?;
+            Ok(())
+        })
+        .unwrap();
+        pb.add_in::<Region, _>(|r, _| {
+            r.name = *b"DESC\0\0\0\0";
+            r.offset = 0x1_0000;
+            r.size = 0x1_0000;
+            r.measurement_group = 0;
+            r.version = 1;
+            r.flags = RegionFlags::new().with_persistent(true);
+            Ok(())
+        })
+        .unwrap();
+        let pers_bytes = pb.finish().into_bytes(&pers_buf).unwrap();
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                pers_bytes,
+                &ValidationOptions::earlgrey().with_offsets(Some(0x1_0000), None),
+                None,
+            )
+            .err(),
+            Some(ValidationError::DescriptorRegionMissingOrInvalid)
         );
     }
 }
