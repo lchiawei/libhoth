@@ -21,13 +21,13 @@ cc_library(
     name = "tlvtool_bssl",
     srcs = ["src/bssl_wrapper.c"],
     hdrs = ["src/bssl_wrapper.h"],
-    visibility = ["//tools/tlvtool:__pkg__"],
     deps = ["@boringssl//:crypto"],
 )
 
 rust_library(
     name = "tlvtool_lib",
     srcs = [
+        "src/bssl.rs",
         "src/builder.rs",
         "src/cli.rs",
         "src/crypto.rs",
