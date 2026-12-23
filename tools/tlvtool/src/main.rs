@@ -16,8 +16,10 @@
 
 use argh::FromArgs;
 use std::process::ExitCode;
+use tlvtool::cli::ImgDescArgs;
 use tlvtool::cli::InspectArgs;
 use tlvtool::cli::KrrArgs;
+use tlvtool::cli::handle_imgdesc;
 use tlvtool::cli::handle_inspect;
 use tlvtool::cli::handle_krr;
 
@@ -32,16 +34,19 @@ pub struct Cli {
     pub command: Commands,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
 #[argh(subcommand)]
 pub enum Commands {
     Krr(KrrArgs),
+    ImgDesc(ImgDescArgs),
     Inspect(InspectArgs),
 }
 
 pub fn run_command(command: Commands) -> anyhow::Result<String> {
     match command {
         Commands::Krr(krr) => handle_krr(krr),
+        Commands::ImgDesc(imgdesc) => handle_imgdesc(imgdesc),
         Commands::Inspect(args) => handle_inspect(args),
     }
 }

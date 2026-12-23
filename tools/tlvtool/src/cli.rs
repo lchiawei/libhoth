@@ -16,11 +16,16 @@
 
 use crate::builder::RecordBuilder;
 use crate::builder::parse_digest32;
+use crate::crypto::parse_mldsa44_public_key;
+use crate::crypto::to_hex;
+use crate::imgdesc::ImgDescBuilder;
+use crate::imgdesc::config::NumberOrHex;
 use crate::inspect::inspect_file;
 use crate::signature::HybridSignatureFiles;
 use crate::signature::SignedRecordBuilder;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use argh::FromArgs;
 use std::path::Path;
 
@@ -174,6 +179,180 @@ pub fn handle_sign(args: SignArgs) -> Result<String> {
         signed.signed_size(),
         fingerprint,
     ))
+}
+
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand, name = "imgdesc")]
+/// ImageDescriptor 2.0 (IMGD / IMGC) commands.
+pub struct ImgDescArgs {
+    #[argh(subcommand)]
+    pub command: ImgDescCommands,
+}
+
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand)]
+pub enum ImgDescCommands {
+    Prepare(ImgDescPrepareArgs),
+}
+
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand, name = "prepare")]
+/// Build an unsigned ImageDescriptor (IMGD), optional composed image, and 32-byte SHA-256(IMGD) / 64-byte ML-DSA mu.
+pub struct ImgDescPrepareArgs {
+    /// path to the layout configuration file (.json or .pb).
+    #[argh(positional)]
+    pub config: String,
+
+    /// output unsigned descriptor file path (.unsigned).
+    #[argh(option, short = 'o')]
+    pub out: Option<String>,
+
+    /// optional base flash image file path to compose regions into.
+    #[argh(option)]
+    pub image: Option<String>,
+
+    /// optional output path for the composed flash image (with 0xFF in descriptor region).
+    #[argh(option)]
+    pub out_image: Option<String>,
+
+    /// optional output path for the 32-byte SHA-256(IMGD) digest.
+    #[argh(option)]
+    pub out_digest: Option<String>,
+
+    /// optional path to ML-DSA-44 public key file to compute 64-byte FIPS 204 Pure ML-DSA-44 mu over raw IMGD bytes.
+    #[argh(option)]
+    pub mldsa_public_key: Option<String>,
+
+    /// optional output path for the 64-byte ML-DSA-44 mu message representative.
+    #[argh(option)]
+    pub out_mldsa_mu: Option<String>,
+
+    /// optional primary descriptor offset alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub descriptor_alignment: Option<String>,
+
+    /// optional region offset and size alignment in bytes (default 0x1000 = 4 KiB).
+    #[argh(option)]
+    pub region_alignment: Option<String>,
+
+    /// optional write_protect region alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub write_protect_alignment: Option<String>,
+
+    /// optional maximum IMGD byte size limit (unconstrained by default; e.g. 2048 for Earl Grey).
+    #[argh(option)]
+    pub max_imgd_size: Option<String>,
+
+    /// allow non-ASCII 8-byte values in image_vendor, image_family, and region names.
+    #[argh(switch)]
+    pub allow_non_ascii_names: bool,
+}
+
+pub fn handle_imgdesc(args: ImgDescArgs) -> Result<String> {
+    match args.command {
+        ImgDescCommands::Prepare(prep_args) => handle_imgdesc_prepare(prep_args),
+    }
+}
+
+fn parse_alignment_arg(flag: &str, raw: &str) -> Result<u32> {
+    let val = NumberOrHex::parse_str(raw).with_context(|| format!("Invalid {flag}"))?;
+    ensure!(
+        val >= 4 && val.is_power_of_two(),
+        "Invalid {flag}: {raw} (must be a power of two >= 4 bytes)"
+    );
+    Ok(val)
+}
+
+fn apply_cli_validation_overrides(
+    mut builder: ImgDescBuilder,
+    descriptor_alignment: Option<&str>,
+    region_alignment: Option<&str>,
+    write_protect_alignment: Option<&str>,
+    max_imgd_size: Option<&str>,
+    allow_non_ascii_names: bool,
+) -> Result<ImgDescBuilder> {
+    if let Some(s) = descriptor_alignment {
+        builder = builder.descriptor_alignment(parse_alignment_arg("--descriptor-alignment", s)?);
+    }
+    if let Some(s) = region_alignment {
+        builder = builder.region_alignment(parse_alignment_arg("--region-alignment", s)?);
+    }
+    if let Some(s) = write_protect_alignment {
+        builder =
+            builder.write_protect_alignment(parse_alignment_arg("--write-protect-alignment", s)?);
+    }
+    if let Some(s) = max_imgd_size {
+        builder =
+            builder.max_imgd_size(NumberOrHex::parse_str(s).context("Invalid --max-imgd-size")?);
+    }
+    if allow_non_ascii_names {
+        builder = builder.allow_non_ascii_names(true);
+    }
+    Ok(builder)
+}
+
+pub fn handle_imgdesc_prepare(args: ImgDescPrepareArgs) -> Result<String> {
+    ensure!(
+        !(args.mldsa_public_key.is_some() && args.out_mldsa_mu.is_none()),
+        "--mldsa-public-key requires --out-mldsa-mu"
+    );
+    let base_image = match &args.image {
+        Some(p) => Some(std::fs::read(p).with_context(|| format!("Failed to read image {p}"))?),
+        None => None,
+    };
+    let builder = apply_cli_validation_overrides(
+        ImgDescBuilder::from_file(&args.config).context("Failed to load imgdesc config")?,
+        args.descriptor_alignment.as_deref(),
+        args.region_alignment.as_deref(),
+        args.write_protect_alignment.as_deref(),
+        args.max_imgd_size.as_deref(),
+        args.allow_non_ascii_names,
+    )?;
+    let prepared = builder
+        .skip_prebuilt_signatures(true)
+        .prepare(base_image.as_deref(), args.out_image.is_some())
+        .context("Failed to prepare unsigned ImageDescriptor")?;
+
+    if let Some(out_img_path) = &args.out_image {
+        let img = prepared
+            .composed_image
+            .as_ref()
+            .context("No composed image available")?;
+        std::fs::write(out_img_path, img)
+            .with_context(|| format!("Failed to write composed image to {out_img_path}"))?;
+    }
+
+    if let Some(digest_path) = &args.out_digest {
+        std::fs::write(digest_path, prepared.unsigned.imgd_digest())
+            .with_context(|| format!("Failed to write SHA-256(IMGD) digest to {digest_path}"))?;
+    }
+
+    if let Some(mu_path) = &args.out_mldsa_mu {
+        let pk_path = args
+            .mldsa_public_key
+            .as_deref()
+            .context("--out-mldsa-mu requires --mldsa-public-key")?;
+        let pk_raw = std::fs::read(pk_path)
+            .with_context(|| format!("Failed to read ML-DSA public key {pk_path}"))?;
+        let pk = parse_mldsa44_public_key(&pk_raw)?;
+        let mu = prepared.unsigned.mldsa44_mu(&pk)?;
+        std::fs::write(mu_path, mu)
+            .with_context(|| format!("Failed to write ML-DSA mu to {mu_path}"))?;
+    }
+
+    match args.out.as_deref() {
+        Some(path) => {
+            std::fs::write(path, prepared.unsigned.as_bytes())
+                .with_context(|| format!("Failed to write {path}"))?;
+            Ok(format!(
+                "Unsigned ImageDescriptor (IMGD) written to {path} ({} bytes)\n  SHA-256(IMGD): {}",
+                prepared.unsigned.as_bytes().len(),
+                to_hex(prepared.unsigned.imgd_digest())
+            ))
+        }
+        None => inspect_file(prepared.unsigned.as_bytes())
+            .context("Failed to inspect prepared ImageDescriptor"),
+    }
 }
 
 #[cfg(test)]
