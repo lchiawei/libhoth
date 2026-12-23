@@ -23,6 +23,7 @@ use crate::crypto::MLDSA44_SIGNATURE_LEN;
 use crate::crypto::SLHDSA128S_SIGNATURE_LEN;
 use crate::crypto::compute_mldsa44_mu;
 use crate::crypto::from_hex;
+use crate::crypto::hash_slices;
 use crate::crypto::le_bytes;
 use crate::crypto::mldsa44_sign_imgd;
 use crate::crypto::p256_sign;
@@ -33,12 +34,22 @@ use crate::crypto::parse_p256_private_key;
 use crate::crypto::parse_p256_public_key;
 use crate::crypto::parse_p256_signature;
 use crate::crypto::sha256;
+use crate::crypto::to_hex;
+use crate::imgdesc::composer::compose_flash_image;
+use crate::imgdesc::composer::read_region_bytes;
+use crate::imgdesc::config::ImgDescConfig;
+use crate::imgdesc::config::MeasurementConfig;
+use crate::imgdesc::config::NumberOrHex;
 use crate::imgdesc::config::PublicKeyConfig;
 use crate::imgdesc::config::SignatureContainerConfig;
 use crate::imgdesc::config::SignatureDataConfig;
+use crate::imgdesc::config::parse_image_domain;
 use crate::imgdesc::verifier::HostCrypto;
 use crate::imgdesc::verifier::stream_validate_standalone_imgc;
+use alloc::collections::BTreeSet;
 use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use anyhow::Context;
@@ -48,6 +59,7 @@ use anyhow::bail;
 use anyhow::ensure;
 use openprot_imgdesc::DescriptorSigner;
 use openprot_imgdesc::HashAlgorithm;
+use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
 use openprot_imgdesc::SUB_IMG_DESCRIPTOR_MAGIC;
 use openprot_imgdesc::ValidationOptions;
 use openprot_imgdesc::parse_and_validate_sigc;
@@ -60,9 +72,12 @@ use openprot_tlv::TlvData;
 use openprot_tlv::TlvHeader;
 use openprot_tlv::TlvObject;
 use openprot_tlv::TlvQuery;
+use openprot_tlv::word_size_of;
 use proto::imgdesc::ImageDescriptorContainerExt;
 use proto::imgdesc::ImageDescriptorExt;
 use std::path::Path;
+use std::path::PathBuf;
+use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
 /// Maximum total `IMGC` container size representable by a 16-bit TLV `word_len`
@@ -95,6 +110,52 @@ pub fn digest_byte_len(alg: HashAlgorithm) -> usize {
 }
 
 /// Validates and encodes a fixed 8-byte identifier (`image_vendor`, `image_family`, `Region.name`).
+fn encode_fixed_name_8(field: &str, s: &str, allow_non_ascii: bool) -> Result<[u8; 8]> {
+    if !allow_non_ascii {
+        ensure!(
+            !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_graphic()),
+            "{field} must be 1..=8 graphic ASCII characters (unless allow_non_ascii_names is enabled): '{s}'"
+        );
+        let mut out = [0u8; 8];
+        out[..s.len()].copy_from_slice(s.as_bytes());
+        return Ok(out);
+    }
+
+    if let Some(hex_str) = s.strip_prefix("hex:") {
+        let raw = from_hex(hex_str).with_context(|| format!("Invalid hex in {field}"))?;
+        let arr: [u8; 8] = raw
+            .try_into()
+            .map_err(|_| anyhow!("{field} 'hex:...' value must decode to 8 bytes"))?;
+        return Ok(arr);
+    }
+
+    ensure!(
+        !s.is_empty() && s.len() <= 8,
+        "{field} must be 1..=8 bytes (got {} bytes; use 'hex:0000000000000000' for all-zero)",
+        s.len()
+    );
+    let mut out = [0u8; 8];
+    out[..s.len()].copy_from_slice(s.as_bytes());
+    Ok(out)
+}
+
+/// Validates and NUL-pads the 16-byte `IMGD.identifier` (`"ImageDescriptor\0"` or `"SubImgDescriptor"`).
+fn identifier_16(s: &str) -> Result<String> {
+    ensure!(s.is_ascii(), "identifier must be ASCII (got '{s}')");
+    ensure!(
+        s.len() <= 16,
+        "identifier exceeds 16 bytes (got {} bytes)",
+        s.len()
+    );
+    let mut padded = String::from(s);
+    padded.push_str(&"\0".repeat(16 - s.len()));
+    ensure!(
+        padded.as_bytes() == IMG_DESCRIPTOR_MAGIC || padded.as_bytes() == SUB_IMG_DESCRIPTOR_MAGIC,
+        "identifier must be 'ImageDescriptor' or 'SubImgDescriptor' (got '{s}')"
+    );
+    Ok(padded)
+}
+
 /// Builds a `crypto_rust_proto::PublicKey` from [`PublicKeyConfig`].
 pub fn build_public_key_proto(cfg: &PublicKeyConfig) -> Result<crypto_rust_proto::PublicKey> {
     let domain = parse_key_domain(&cfg.key_domain)?;
@@ -944,6 +1005,533 @@ impl SignedImgDescBuilder {
             unsigned_size,
             imgd_digest: *self.unsigned.imgd_digest(),
             descriptor_offset: self.unsigned.descriptor_offset(),
+        })
+    }
+}
+
+/// Output of `ImgDescBuilder::prepare`, containing the unsigned `IMGD`, optional composed
+/// flash image (with `0xFF` in the descriptor region), and optional pre-wrapped `SignedImgDesc`
+/// (when `config.signatures` was populated, e.g. from `tlvtool inspect --format json`).
+pub struct PreparedImgDesc {
+    pub config: ImgDescConfig,
+    pub unsigned: UnsignedImgDesc,
+    pub prebuilt_signed: Option<SignedImgDesc>,
+    pub composed_image: Option<Vec<u8>>,
+}
+
+impl PreparedImgDesc {
+    /// Signs this prepared descriptor using `signer` and wraps it into a validated [`SignedImgDesc`].
+    pub fn sign_with<S>(&self, signer: &S) -> Result<SignedImgDesc>
+    where
+        S: DescriptorSigner + ?Sized,
+        S::Error: core::fmt::Debug,
+    {
+        let mut opts = self.config.validation_options();
+        if opts.flash_size.is_none()
+            && let Some(img) = &self.composed_image
+        {
+            opts.flash_size = Some(
+                u32::try_from(img.len()).context("Flash image size exceeds u32::MAX (4 GiB)")?,
+            );
+        }
+        self.sign_with_options(signer, &opts)
+    }
+
+    /// Signs this prepared descriptor using `signer` and validates the built `IMGC` against `options`.
+    pub fn sign_with_options<S>(
+        &self,
+        signer: &S,
+        options: &ValidationOptions,
+    ) -> Result<SignedImgDesc>
+    where
+        S: DescriptorSigner + ?Sized,
+        S::Error: core::fmt::Debug,
+    {
+        let sb = match &self.prebuilt_signed {
+            Some(pre) => SignedImgDescBuilder::from_bytes(pre.as_bytes())?,
+            None => SignedImgDescBuilder::new(self.unsigned.clone()),
+        };
+        sb.add_signature_with_signer(signer)?
+            .build_with_options(options)
+    }
+}
+
+/// Builder that compiles an [`ImgDescConfig`] (`.json` or `.pb`) into an [`UnsignedImgDesc`]
+/// (and optional composed flash image).
+pub struct ImgDescBuilder {
+    config: ImgDescConfig,
+    base_dir: Option<PathBuf>,
+    skip_signature_verification: bool,
+    skip_prebuilt_signatures: bool,
+}
+
+impl ImgDescBuilder {
+    pub fn from_config(config: ImgDescConfig, base_dir: Option<PathBuf>) -> Self {
+        Self {
+            config,
+            base_dir,
+            skip_signature_verification: false,
+            skip_prebuilt_signatures: false,
+        }
+    }
+
+    /// Opt out of cryptographic verification and key-domain checking of pre-populated
+    /// `config.signatures` during [`prepare`](Self::prepare).
+    pub fn skip_signature_verification(mut self, skip: bool) -> Self {
+        self.skip_signature_verification = skip;
+        self
+    }
+
+    /// Skip building and verifying `prebuilt_signed` from `config.signatures` during
+    /// [`prepare`](Self::prepare), producing only the unsigned `IMGD` (used by
+    /// `imgdesc prepare` when regenerating an unsigned descriptor from exported JSON).
+    pub fn skip_prebuilt_signatures(mut self, skip: bool) -> Self {
+        self.skip_prebuilt_signatures = skip;
+        self
+    }
+
+    pub fn descriptor_alignment(mut self, align: u32) -> Self {
+        self.config.descriptor_alignment = Some(NumberOrHex(align));
+        self
+    }
+
+    pub fn region_alignment(mut self, align: u32) -> Self {
+        self.config.region_alignment = Some(NumberOrHex(align));
+        self
+    }
+
+    pub fn write_protect_alignment(mut self, align: u32) -> Self {
+        self.config.write_protect_alignment = Some(NumberOrHex(align));
+        self
+    }
+
+    pub fn max_imgd_size(mut self, max_bytes: u32) -> Self {
+        self.config.max_imgd_size = Some(NumberOrHex(max_bytes));
+        self
+    }
+
+    pub fn allow_non_ascii_names(mut self, allow: bool) -> Self {
+        self.config.allow_non_ascii_names = allow;
+        self
+    }
+
+    pub fn from_json_str(json_str: &str, base_dir: Option<PathBuf>) -> Result<Self> {
+        let config: ImgDescConfig = serde_json::from_str(json_str)
+            .context("Failed to parse ImageDescriptor JSON config")?;
+        Ok(Self::from_config(config, base_dir))
+    }
+
+    /// Loads an `ImgDescBuilder` from either a JSON file (`.json`) or a binary Protobuf file (`.pb`).
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let base_dir = p.parent().map(Path::to_path_buf);
+        if p.extension().is_some_and(|ext| ext == "pb") {
+            let pb_bytes =
+                std::fs::read(p).with_context(|| format!("Failed to read {}", p.display()))?;
+            Self::from_protobuf_bytes(&pb_bytes, base_dir)
+        } else {
+            let content = std::fs::read_to_string(p)
+                .with_context(|| format!("Failed to read {}", p.display()))?;
+            Self::from_json_str(&content, base_dir)
+        }
+    }
+
+    /// Decodes a binary Protobuf `ImageDescriptor` or `ImageDescriptorContainer` into
+    /// [`ImgDescBuilder`] while preserving strict default validation options.
+    pub fn from_protobuf_bytes(pb_bytes: &[u8], base_dir: Option<PathBuf>) -> Result<Self> {
+        let config = crate::imgdesc::config::imgdesc_config_from_protobuf_bytes(pb_bytes)?;
+        Ok(Self::from_config(config, base_dir))
+    }
+
+    /// Builds the unsigned `IMGD` (and optional composed flash image) from `self.config`.
+    pub fn prepare(
+        self,
+        base_image: Option<&[u8]>,
+        want_composed_image: bool,
+    ) -> Result<PreparedImgDesc> {
+        let precheck_opts = self.config.validation_options();
+        ensure!(
+            precheck_opts.has_valid_alignments(),
+            "Configured descriptor, region, and write_protect alignments must be powers of two >= 4 bytes"
+        );
+
+        // Pre-validate metadata and region layout before allocating a potentially large
+        // flash image buffer in `compose_flash_image`.
+        let ident_padded = identifier_16(&self.config.identifier)?;
+        let is_sub = ident_padded.as_bytes() == SUB_IMG_DESCRIPTOR_MAGIC;
+        let desc_align = if is_sub {
+            4u32
+        } else {
+            precheck_opts.descriptor_alignment
+        };
+        ensure!(
+            self.config.descriptor_offset.0.is_multiple_of(desc_align),
+            "descriptor_offset (0x{:08x}) is not aligned to 0x{desc_align:x} bytes",
+            self.config.descriptor_offset.0
+        );
+        let allow_non_ascii = self.config.allow_non_ascii_names;
+        let vendor_bytes = encode_fixed_name_8(
+            "Image Vendor",
+            &self.config.version.image_vendor,
+            allow_non_ascii,
+        )?;
+        let family_bytes = encode_fixed_name_8(
+            "Image Family",
+            &self.config.version.image_family,
+            allow_non_ascii,
+        )?;
+        let domain_proto = parse_image_domain(&self.config.version.image_domain)?;
+        if let Some(iver_str) = &self.config.version.image_version {
+            ensure!(
+                !iver_str.is_empty() && iver_str.bytes().all(|b| (0x20..=0x7e).contains(&b)),
+                "image_version must be non-empty printable ASCII"
+            );
+        }
+
+        let mut region_name_bytes = Vec::with_capacity(self.config.regions.len());
+        let mut region_spans: Vec<(u32, u32)> = Vec::with_capacity(self.config.regions.len());
+        let mut found_desc_region = false;
+        let reg_align = precheck_opts.region_alignment;
+        let wp_align = precheck_opts.write_protect_alignment;
+        for (idx, reg) in self.config.regions.iter().enumerate() {
+            let reg_name = encode_fixed_name_8("Region Name", &reg.name, allow_non_ascii)?;
+            region_name_bytes.push(reg_name);
+            ensure!(
+                reg.size.0 > 0,
+                "Region #{idx} ('{}') has zero size",
+                reg.name
+            );
+            let end = reg.offset.0.checked_add(reg.size.0).with_context(|| {
+                format!(
+                    "Region #{idx} ('{}') offset (0x{:08x}) + size (0x{:08x}) overflows u32",
+                    reg.name, reg.offset.0, reg.size.0
+                )
+            })?;
+            ensure!(
+                reg.offset.0.is_multiple_of(reg_align) && reg.size.0.is_multiple_of(reg_align),
+                "Region #{idx} ('{}') offset/size must be aligned to 0x{reg_align:x} bytes",
+                reg.name
+            );
+            if reg.flags.write_protect {
+                ensure!(
+                    reg.offset.0.is_multiple_of(wp_align) && reg.size.0.is_multiple_of(wp_align),
+                    "Write-protected region #{idx} ('{}') offset/size must be aligned to 0x{wp_align:x} bytes",
+                    reg.name
+                );
+            }
+            ensure!(
+                !(reg.flags.persistent && reg.flags.measure),
+                "Region #{idx} ('{}') cannot set both persistent and measure",
+                reg.name
+            );
+            ensure!(
+                !reg.flags.measure_deferred || reg.flags.measure,
+                "Region #{idx} ('{}') sets measure_deferred without measure",
+                reg.name
+            );
+            ensure!(
+                reg.flags.measure || reg.measurement_group == 0,
+                "Unmeasured region #{idx} ('{}') must have measurement_group == 0",
+                reg.name
+            );
+            for (prev_idx, &(prev_start, prev_end)) in region_spans.iter().enumerate() {
+                ensure!(
+                    !(reg.offset.0 < prev_end && prev_start < end),
+                    "Region #{idx} ('{}') overlaps region #{prev_idx}",
+                    reg.name
+                );
+            }
+            if !reg.flags.measure
+                && !reg.flags.persistent
+                && reg.offset.0 <= self.config.descriptor_offset.0
+                && self.config.descriptor_offset.0 < end
+            {
+                found_desc_region = true;
+            }
+            region_spans.push((reg.offset.0, end));
+        }
+        ensure!(
+            found_desc_region,
+            "descriptor_offset (0x{:08x}) does not fall inside any unmeasured non-persistent region",
+            self.config.descriptor_offset.0
+        );
+
+        let has_region_files = self.config.regions.iter().any(|r| r.file.is_some());
+        let composed_image = if want_composed_image || base_image.is_some() || has_region_files {
+            Some(compose_flash_image(
+                &self.config,
+                self.base_dir.as_deref(),
+                base_image,
+            )?)
+        } else {
+            None
+        };
+
+        let ts_lo = (self.config.version.image_timestamp & 0xFFFF_FFFF) as u32;
+        let ts_hi = (self.config.version.image_timestamp >> 32) as u32;
+
+        // `imgdesc.proto` declares fixed 8-byte names as proto3 `string` fields for
+        // readability; we populate a valid UTF-8 8-byte placeholder and patch the raw
+        // 8-byte fields in-place below so non-ASCII (`allow_non_ascii_names`) values work.
+        let mut vers_proto = protobuf::proto!(imgdesc_rust_proto::PayloadVersion {
+            security_version: self.config.version.security_version,
+            image_vendor: identity_rust_proto::ImageVendor { name: "________" },
+            image_family: identity_rust_proto::ImageFamily { name: "________" },
+            image_domain: domain_proto,
+            image_timestamp: imgdesc_rust_proto::Timestamp {
+                lo: ts_lo,
+                hi: ts_hi,
+            },
+        });
+        if let Some(iver_str) = &self.config.version.image_version {
+            vers_proto.set_image_version(protobuf::proto!(imgdesc_rust_proto::ImageVersion {
+                version: iver_str.as_bytes().to_vec(),
+            }));
+        }
+
+        let mut region_protos = Vec::with_capacity(self.config.regions.len());
+        let mut measured_groups_in_order = Vec::new();
+        let mut seen_groups = BTreeSet::new();
+
+        for reg in &self.config.regions {
+            if reg.flags.measure && seen_groups.insert(reg.measurement_group) {
+                measured_groups_in_order.push(reg.measurement_group);
+            }
+            let r_proto = protobuf::proto!(imgdesc_rust_proto::Region {
+                name: "________",
+                offset: reg.offset.0,
+                size: reg.size.0,
+                measurement_group: reg.measurement_group,
+                version: reg.version,
+                flags: imgdesc_rust_proto::RegionFlags {
+                    measure: reg.flags.measure,
+                    measure_deferred: reg.flags.measure_deferred,
+                    write_protect: reg.flags.write_protect,
+                    persistent: reg.flags.persistent,
+                    mailbox: reg.flags.mailbox,
+                    rot_private: reg.flags.rot_private,
+                    subregion: reg.flags.subregion,
+                },
+            });
+            region_protos.push(r_proto);
+        }
+
+        // Resolve measurements: if `config.measurements` is empty, auto-generate SHA2_256
+        // entries for every measured group in `measured_groups_in_order`.
+        let meas_configs: Vec<MeasurementConfig> = if self.config.measurements.is_empty() {
+            measured_groups_in_order
+                .iter()
+                .map(|&g| MeasurementConfig {
+                    measurement_group: g,
+                    algorithm: "SHA2_256".to_string(),
+                    digest: None,
+                })
+                .collect()
+        } else {
+            self.config.measurements.clone()
+        };
+
+        let mut meas_protos = Vec::with_capacity(meas_configs.len());
+        for m_cfg in &meas_configs {
+            let alg = parse_hash_algorithm(&m_cfg.algorithm)?;
+            let digest_bytes = if let Some(hex_str) = &m_cfg.digest {
+                let raw = from_hex(hex_str).with_context(|| {
+                    format!(
+                        "Invalid digest hex for measurement_group {}",
+                        m_cfg.measurement_group
+                    )
+                })?;
+                let expected_len = digest_byte_len(alg);
+                ensure!(
+                    raw.len() == expected_len,
+                    "Measurement group {} ({}) digest must be {expected_len} bytes (got {})",
+                    m_cfg.measurement_group,
+                    m_cfg.algorithm,
+                    raw.len()
+                );
+                // When image or region files are available, cross-verify the pre-populated
+                // digest against the actual region bytes so stale digests are caught early.
+                let group_regions: Vec<_> = self
+                    .config
+                    .regions
+                    .iter()
+                    .filter(|r| r.flags.measure && r.measurement_group == m_cfg.measurement_group)
+                    .collect();
+                let can_verify_bytes = !group_regions.is_empty()
+                    && (composed_image.is_some() || group_regions.iter().all(|r| r.file.is_some()));
+                if can_verify_bytes {
+                    let mut group_buffers = Vec::with_capacity(group_regions.len());
+                    for reg in group_regions {
+                        group_buffers.push(read_region_bytes(
+                            reg,
+                            self.base_dir.as_deref(),
+                            composed_image.as_deref(),
+                        )?);
+                    }
+                    let slice_refs: Vec<&[u8]> = group_buffers.iter().map(Vec::as_slice).collect();
+                    let computed = hash_slices(alg, &slice_refs)?;
+                    ensure!(
+                        computed == raw,
+                        "Pre-populated digest for measurement_group {} ({}) does not match image/region bytes (configured {}, computed {})",
+                        m_cfg.measurement_group,
+                        m_cfg.algorithm,
+                        to_hex(&raw),
+                        to_hex(&computed)
+                    );
+                }
+                raw
+            } else {
+                let mut group_buffers = Vec::new();
+                for reg in &self.config.regions {
+                    if reg.flags.measure && reg.measurement_group == m_cfg.measurement_group {
+                        let bytes = read_region_bytes(
+                            reg,
+                            self.base_dir.as_deref(),
+                            composed_image.as_deref(),
+                        )?;
+                        group_buffers.push(bytes);
+                    }
+                }
+                ensure!(
+                    !group_buffers.is_empty(),
+                    "Measurement group {} has no corresponding measured regions",
+                    m_cfg.measurement_group
+                );
+                let slice_refs: Vec<&[u8]> = group_buffers.iter().map(Vec::as_slice).collect();
+                hash_slices(alg, &slice_refs)?
+            };
+
+            let mut m_proto = protobuf::proto!(imgdesc_rust_proto::Measurement {
+                measurement_group: m_cfg.measurement_group,
+            });
+            match alg {
+                HashAlgorithm::Sha2_256 => {
+                    m_proto.set_sha2_256(protobuf::proto!(crypto_rust_proto::Sha2_256Digest {
+                        data: digest_bytes,
+                    }));
+                }
+                HashAlgorithm::Sha2_384 => {
+                    m_proto.set_sha2_384(protobuf::proto!(crypto_rust_proto::Sha2_384Digest {
+                        data: digest_bytes,
+                    }));
+                }
+                HashAlgorithm::Sha2_512 => {
+                    m_proto.set_sha2_512(protobuf::proto!(crypto_rust_proto::Sha2_512Digest {
+                        data: digest_bytes,
+                    }));
+                }
+                HashAlgorithm::Sha3_256 => {
+                    m_proto.set_sha3_256(protobuf::proto!(crypto_rust_proto::Sha3_256Digest {
+                        data: digest_bytes,
+                    }));
+                }
+                HashAlgorithm::Sha3_384 => {
+                    m_proto.set_sha3_384(protobuf::proto!(crypto_rust_proto::Sha3_384Digest {
+                        data: digest_bytes,
+                    }));
+                }
+                HashAlgorithm::Sha3_512 => {
+                    m_proto.set_sha3_512(protobuf::proto!(crypto_rust_proto::Sha3_512Digest {
+                        data: digest_bytes,
+                    }));
+                }
+            }
+            meas_protos.push(m_proto);
+        }
+
+        let mut pkey_protos = Vec::with_capacity(self.config.public_keys.len());
+        for pk_cfg in &self.config.public_keys {
+            pkey_protos.push(build_public_key_proto(pk_cfg)?);
+        }
+
+        let imgd_proto = protobuf::proto!(imgdesc_rust_proto::ImageDescriptor {
+            identifier: ident_padded,
+            descriptor_offset: self.config.descriptor_offset.0,
+            version: vers_proto,
+            region: region_protos.into_iter(),
+            measurement: meas_protos.into_iter(),
+            public_key: pkey_protos.into_iter(),
+        });
+
+        let mut tlv_words = openprot_tlv_proto_conv::message_to_tlv(
+            imgdesc_descriptor::descriptor_set(),
+            &imgd_proto,
+        )
+        .context("Failed to convert ImageDescriptor protobuf to TLV wire format")?;
+
+        // Write fixed 8-byte names directly into VERS and REGN TLV structs (supporting both
+        // ASCII(Z) and raw 8-byte values when allow_non_ascii_names is enabled):
+        let mut cur_word =
+            word_size_of::<TlvHeader>() + word_size_of::<proto::imgdesc::ImageDescriptor>();
+        let mut reg_idx = 0usize;
+        while cur_word < tlv_words.len() {
+            let hdr_end = cur_word
+                .checked_add(2)
+                .context("Child header offset overflow in encoded IMGD")?;
+            let hdr_words = tlv_words
+                .get(cur_word..hdr_end)
+                .context("Truncated child header in encoded IMGD")?;
+            let hdr = TlvHeader::read_from_bytes(hdr_words.as_bytes())
+                .map_err(|_| anyhow!("Invalid child TlvHeader in encoded IMGD"))?;
+            let payload_start = hdr_end;
+            let payload_end = payload_start
+                .checked_add(usize::from(hdr.word_len))
+                .context("Child payload offset overflow in encoded IMGD")?;
+            let payload_words = tlv_words
+                .get_mut(payload_start..payload_end)
+                .context("Truncated child payload in encoded IMGD")?;
+            if hdr.tag == proto::imgdesc::PayloadVersion::TAG {
+                let (vers_mut, _) =
+                    proto::imgdesc::PayloadVersion::mut_from_prefix(payload_words.as_mut_bytes())
+                        .map_err(|_| anyhow!("Undersized VERS payload"))?;
+                vers_mut.image_vendor.name = vendor_bytes;
+                vers_mut.image_family.name = family_bytes;
+            } else if hdr.tag == proto::imgdesc::Region::TAG {
+                let (reg_mut, _) =
+                    proto::imgdesc::Region::mut_from_prefix(payload_words.as_mut_bytes())
+                        .map_err(|_| anyhow!("Undersized REGN payload"))?;
+                let name_bytes = region_name_bytes
+                    .get(reg_idx)
+                    .context("More REGN items encoded than configured")?;
+                reg_mut.name = *name_bytes;
+                reg_idx += 1;
+            }
+            cur_word = payload_end;
+        }
+        ensure!(
+            reg_idx == region_name_bytes.len(),
+            "Encoded REGN count ({reg_idx}) did not match configured region count ({})",
+            region_name_bytes.len()
+        );
+
+        let mut opts = self.config.validation_options();
+        if opts.flash_size.is_none()
+            && let Some(img) = &composed_image
+        {
+            opts.flash_size = Some(
+                u32::try_from(img.len()).context("Flash image size exceeds u32::MAX (4 GiB)")?,
+            );
+        }
+
+        let unsigned = UnsignedImgDesc::from_bytes_with_options(tlv_words.as_bytes(), &opts)?;
+
+        let prebuilt_signed =
+            if !self.skip_prebuilt_signatures && !self.config.signatures.is_empty() {
+                let mut sb = SignedImgDescBuilder::new(unsigned.clone())
+                    .skip_signature_verification(self.skip_signature_verification);
+                for sigc_cfg in &self.config.signatures {
+                    sb = sb.add_signature_container(build_sigc_proto(sigc_cfg)?);
+                }
+                Some(sb.build_with_options(&opts)?)
+            } else {
+                None
+            };
+
+        Ok(PreparedImgDesc {
+            config: self.config,
+            unsigned,
+            prebuilt_signed,
+            composed_image,
         })
     }
 }
