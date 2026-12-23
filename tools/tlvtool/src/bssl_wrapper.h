@@ -29,6 +29,27 @@ extern "C" {
 #define TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES 2420u
 #define TLVTOOL_BSSL_MLDSA44_MU_BYTES 64u
 
+#define TLVTOOL_BSSL_P256_SCALAR_BYTES 32u
+#define TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES 64u
+#define TLVTOOL_BSSL_P256_SIGNATURE_BYTES 64u
+#define TLVTOOL_BSSL_SHA256_BYTES 32u
+#define TLVTOOL_BSSL_SHA384_BYTES 48u
+#define TLVTOOL_BSSL_SHA512_BYTES 64u
+// LINT.ThenChange(//tools/tlvtool/src/crypto.rs)
+
+// Hash algorithm discriminants for tlvtool_bssl_hash_slices.
+// LINT.IfChange(bssl_hash_algs)
+typedef enum tlvtool_bssl_hash_alg {
+  TLVTOOL_BSSL_HASH_SHA2_256 = 1,
+  TLVTOOL_BSSL_HASH_SHA2_384 = 2,
+  TLVTOOL_BSSL_HASH_SHA2_512 = 3,
+  TLVTOOL_BSSL_HASH_SHA3_256 = 4,
+  TLVTOOL_BSSL_HASH_SHA3_384 = 5,
+  TLVTOOL_BSSL_HASH_SHA3_512 = 6,
+} tlvtool_bssl_hash_alg;
+// LINT.ThenChange(//tools/tlvtool/src/bssl.rs)
+
+// Status codes returned by `tlvtool_bssl_*` functions.
 // Functions distinguish internal backend errors (TLVTOOL_BSSL_ERR = -1, e.g.
 // null pointers, allocation failure, or BoringSSL API failure) from invalid
 // signatures or rejected inputs (TLVTOOL_BSSL_INVALID = 0) and success
@@ -88,8 +109,71 @@ tlvtool_bssl_status tlvtool_bssl_mldsa44_verify(
     const uint8_t sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES], const uint8_t* msg,
     size_t msg_len);
 
+// Derives big-endian P-256 public coordinates `X || Y` from a 32-byte
+// big-endian private scalar in `[1, n - 1]`.
+// Output buffer must not alias input buffer.
+tlvtool_bssl_status tlvtool_bssl_p256_public_from_private(
+    const uint8_t priv_be[TLVTOOL_BSSL_P256_SCALAR_BYTES],
+    uint8_t out_pub_xy_be[TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES]);
+
+// Signs a 32-byte digest with a big-endian P-256 private scalar using
+// randomized `ECDSA_sign_p1363`, writing big-endian `r || s` to `out_sig_rs_be`
+// and big-endian `X || Y` to `out_pub_xy_be`.
+// Output buffers must not alias each other or any input buffer.
+tlvtool_bssl_status tlvtool_bssl_p256_sign_p1363(
+    const uint8_t priv_be[TLVTOOL_BSSL_P256_SCALAR_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA256_BYTES],
+    uint8_t out_sig_rs_be[TLVTOOL_BSSL_P256_SIGNATURE_BYTES],
+    uint8_t out_pub_xy_be[TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES]);
+
+// Verifies a 64-byte big-endian IEEE P1363 signature `r || s` over a 32-byte
+// `digest` against big-endian P-256 public key coordinates `X || Y`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if invalid
+// or key is invalid, and TLVTOOL_BSSL_ERR (-1) on internal error.
+tlvtool_bssl_status tlvtool_bssl_p256_verify_p1363(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA256_BYTES],
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P256_SIGNATURE_BYTES]);
+
+// Validates that 64-byte big-endian coordinates `X || Y` encode a valid point
+// on the P-256 (`prime256v1`) curve (not at infinity).
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if off-curve
+// or at infinity, and TLVTOOL_BSSL_ERR (-1) on internal error.
+tlvtool_bssl_status tlvtool_bssl_p256_validate_public_key(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES]);
+
+// Validates that 64-byte big-endian signature scalars `r || s` satisfy
+// `1 <= r < n` and `1 <= s < n` for the P-256 (`prime256v1`) group order `n`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if out of
+// range, and TLVTOOL_BSSL_ERR (-1) on internal error.
+tlvtool_bssl_status tlvtool_bssl_p256_validate_sig_scalars(
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P256_SIGNATURE_BYTES]);
+
+// Parses a DER-encoded SEC1 `ECPrivateKey` or PKCS#8 `PrivateKeyInfo` P-256
+// private key (requiring `prime256v1` and zero trailing bytes) and writes the
+// validated 32-byte big-endian private scalar to `out_priv_be`.
+// `der` and `out_priv_be` must not alias.
+tlvtool_bssl_status tlvtool_bssl_p256_parse_private_key_der(
+    const uint8_t* der, size_t der_len,
+    uint8_t out_priv_be[TLVTOOL_BSSL_P256_SCALAR_BYTES]);
+
+// Parses a DER-encoded `ECDSA-Sig-Value` (`SEQUENCE { INTEGER r, INTEGER s }`)
+// with zero trailing bytes, validates `1 <= r < n` and `1 <= s < n` against
+// the P-256 group order, and writes 64-byte big-endian `r || s` to
+// `out_sig_rs_be`. `der` and `out_sig_rs_be` must not alias.
+tlvtool_bssl_status tlvtool_bssl_p256_parse_der_sig(
+    const uint8_t* der, size_t der_len,
+    uint8_t out_sig_rs_be[TLVTOOL_BSSL_P256_SIGNATURE_BYTES]);
+
+// Hashes `num_slices` byte buffers using the algorithm selected by `alg` and
+// writes the digest into `out_digest` (which must have exact length `out_len`
+// matching the digest size of `alg`).
+tlvtool_bssl_status tlvtool_bssl_hash_slices(
+    tlvtool_bssl_hash_alg alg, const uint8_t* const* slices, const size_t* lens,
+    size_t num_slices, uint8_t* out_digest, size_t out_len);
+
 #ifdef __cplusplus
-}
+}  // extern "C"
 #endif
 
 #endif  // TOOLS_TLVTOOL_SRC_BSSL_WRAPPER_H_
