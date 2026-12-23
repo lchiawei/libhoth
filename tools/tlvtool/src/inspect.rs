@@ -27,6 +27,11 @@ use zerocopy::IntoBytes;
 /// Maximum number of payload bytes rendered as hex in a leaf node.
 const PREVIEW_BYTES: usize = 32;
 
+/// Maximum container nesting depth traversed by the generic TLV inspector.
+/// Payloads beyond this depth are rendered as opaque hex previews to prevent
+/// stack overflow on adversarially nested inputs.
+const MAX_INSPECT_DEPTH: usize = 16;
+
 /// A node in the raw TLV container hierarchy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RawNode {
@@ -71,8 +76,9 @@ fn preview(header: &TlvHeader, payload: &[u32]) -> Option<String> {
 /// is truncated or implausible.
 ///
 /// Returns the nodes parsed and the number of words they consumed; a payload is
-/// only treated as nested TLV when its containers consume it exactly.
-fn walk(words: &[u32], base_offset: usize) -> (Vec<RawNode>, usize) {
+/// only treated as nested TLV when its containers consume it exactly and the
+/// nesting depth is below [`MAX_INSPECT_DEPTH`].
+fn walk(words: &[u32], base_offset: usize, depth: usize) -> (Vec<RawNode>, usize) {
     let mut nodes = Vec::new();
     let mut consumed = 0;
     for item in TlvData::overlay(words).iter::<TlvAny>() {
@@ -82,8 +88,13 @@ fn walk(words: &[u32], base_offset: usize) -> (Vec<RawNode>, usize) {
         }
         let byte_offset = base_offset + consumed * 4;
         let payload_offset = byte_offset + word_size_of::<TlvHeader>() * 4;
-        let (children, nested_words) = walk(item.extra, payload_offset);
-        let has_nested = !children.is_empty() && nested_words == item.extra.len();
+        let (children, has_nested) = if depth < MAX_INSPECT_DEPTH {
+            let (children, nested_words) = walk(item.extra, payload_offset, depth + 1);
+            let nested = !children.is_empty() && nested_words == item.extra.len();
+            (children, nested)
+        } else {
+            (Vec::new(), false)
+        };
         nodes.push(RawNode {
             byte_offset,
             data_preview: (!has_nested)
@@ -97,7 +108,10 @@ fn walk(words: &[u32], base_offset: usize) -> (Vec<RawNode>, usize) {
     (nodes, consumed)
 }
 
-fn format_tree(nodes: &[RawNode], prefix: &str, out: &mut String) -> fmt::Result {
+fn format_tree(nodes: &[RawNode], prefix: &str, depth: usize, out: &mut String) -> fmt::Result {
+    if depth > MAX_INSPECT_DEPTH {
+        return Ok(());
+    }
     for (i, node) in nodes.iter().enumerate() {
         let is_last = i + 1 == nodes.len();
         writeln!(
@@ -118,7 +132,7 @@ fn format_tree(nodes: &[RawNode], prefix: &str, out: &mut String) -> fmt::Result
         }
         if !node.children.is_empty() {
             writeln!(out, "{}Children:", child_prefix)?;
-            format_tree(&node.children, &child_prefix, out)?;
+            format_tree(&node.children, &child_prefix, depth + 1, out)?;
         }
     }
     Ok(())
@@ -150,7 +164,7 @@ fn format_report(
         "-----------------------------------------------------------------"
     )?;
     writeln!(out, "  TLV Structure Tree:")?;
-    format_tree(nodes, "  ", out)?;
+    format_tree(nodes, "  ", 0, out)?;
     if consumed < words.len() {
         writeln!(
             out,
@@ -164,7 +178,7 @@ fn format_report(
 
 /// Inspects a slice of 32-bit TLV words using the generic wire walker.
 pub fn inspect_words(words: &[u32]) -> Result<String> {
-    let (nodes, consumed) = walk(words, 0);
+    let (nodes, consumed) = walk(words, 0, 0);
     ensure!(
         !nodes.is_empty(),
         "Malformed TLV record: no valid container stream"
@@ -292,5 +306,23 @@ mod tests {
 
         let err = inspect_file(&[]).unwrap_err().to_string();
         assert!(err.contains("empty file"), "{err}");
+    }
+
+    #[test]
+    fn test_deeply_nested_tlv_is_bounded_without_stack_overflow() {
+        // Construct 2,000 nested plausible TLV containers (16 KiB total).
+        let depth = 2_000usize;
+        let mut words = Vec::with_capacity(depth * 2 + 1);
+        for level in 0..depth {
+            let remaining_words = ((depth - level - 1) * 2 + 1) as u32;
+            words.push(u32::from_le_bytes(*b"NEST"));
+            words.push(remaining_words);
+        }
+        words.push(0xdead_beef);
+
+        let report = inspect_words(&words).unwrap();
+        assert!(report.contains("Tag: 'NEST'"), "{report}");
+        // Must cap recursion at MAX_INSPECT_DEPTH and render remaining payload as leaf data.
+        assert!(report.contains("Data: "), "{report}");
     }
 }
