@@ -33,6 +33,8 @@ pub use imgdesc::HostDescriptorVerifier;
 pub use imgdesc::HostStructureValidator;
 pub use imgdesc::ImgDescConfig;
 pub use imgdesc::LocalSoftwareSigner;
+pub use imgdesc::SignedImgDesc;
+pub use imgdesc::SignedImgDescBuilder;
 pub use imgdesc::SliceRegionHasher;
 pub use imgdesc::UnsignedImgDesc;
 pub use imgdesc::VerificationReport;
