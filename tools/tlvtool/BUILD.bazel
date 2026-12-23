@@ -12,9 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "tlvtool_bssl",
+    srcs = ["src/bssl_wrapper.c"],
+    hdrs = ["src/bssl_wrapper.h"],
+    visibility = ["//tools/tlvtool:__pkg__"],
+    deps = ["@boringssl//:crypto"],
+)
 
 rust_library(
     name = "tlvtool_lib",
@@ -30,6 +39,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        ":tlvtool_bssl",
         "//shared/crypto:sha256_sw",
         "//shared/fingerprints",
         "//shared/openprot/proto",

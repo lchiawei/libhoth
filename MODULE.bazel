@@ -11,9 +11,10 @@ libusb_ext = use_extension("//:libusb_extension.bzl", "libusb_extension")
 use_repo(libusb_ext, "libusb")
 
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
-bazel_dep(name = "googletest", version = "1.15.2")
-bazel_dep(name = "platforms", version = "0.0.11")
-bazel_dep(name = "rules_cc", version = "0.2.18")
+bazel_dep(name = "boringssl", version = "0.20261208.0")
+bazel_dep(name = "googletest", version = "1.17.0.bcr.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.19")
 bazel_dep(name = "rules_rust", version = "0.70.0")
 bazel_dep(name = "protobuf", version = "35.1")
 

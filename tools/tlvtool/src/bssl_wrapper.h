@@ -1,0 +1,95 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef TOOLS_TLVTOOL_SRC_BSSL_WRAPPER_H_
+#define TOOLS_TLVTOOL_SRC_BSSL_WRAPPER_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Fixed wire sizes for ML-DSA-44 and ECDSA P-256 primitives.
+// LINT.IfChange(bssl_wire_sizes)
+#define TLVTOOL_BSSL_MLDSA44_SEED_BYTES 32u
+#define TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES 1312u
+#define TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES 2420u
+#define TLVTOOL_BSSL_MLDSA44_MU_BYTES 64u
+
+// Functions distinguish internal backend errors (TLVTOOL_BSSL_ERR = -1, e.g.
+// null pointers, allocation failure, or BoringSSL API failure) from invalid
+// signatures or rejected inputs (TLVTOOL_BSSL_INVALID = 0) and success
+// (TLVTOOL_BSSL_OK = 1).
+// LINT.IfChange(bssl_status)
+typedef enum tlvtool_bssl_status {
+  TLVTOOL_BSSL_ERR = -1,
+  TLVTOOL_BSSL_INVALID = 0,
+  TLVTOOL_BSSL_OK = 1,
+} tlvtool_bssl_status;
+// LINT.ThenChange(//tools/tlvtool/src/bssl.rs)
+
+// Derives the encoded 1312-byte ML-DSA-44 public key from a 32-byte seed.
+// Output buffer must not alias input buffer.
+tlvtool_bssl_status tlvtool_bssl_mldsa44_pub_from_seed(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES],
+    uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES]);
+
+// Computes the 64-byte FIPS 204 Pure ML-DSA-44 message representative `mu`
+// (empty context) for `msg` under the encoded 1312-byte public key `pk`.
+// Output buffer must not alias input buffers.
+tlvtool_bssl_status tlvtool_bssl_mldsa44_compute_mu(
+    const uint8_t pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES], const uint8_t* msg,
+    size_t msg_len, uint8_t out_mu[TLVTOOL_BSSL_MLDSA44_MU_BYTES]);
+
+// Signs a pre-computed 64-byte ML-DSA-44 message representative `mu` using the
+// randomized BoringSSL algorithm with a 32-byte private `seed`.
+// Output buffer must not alias input buffers.
+tlvtool_bssl_status tlvtool_bssl_mldsa44_sign_mu(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES],
+    const uint8_t mu[TLVTOOL_BSSL_MLDSA44_MU_BYTES],
+    uint8_t out_sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES]);
+
+// Derives the public key from `seed` and signs raw `msg` (empty context) using
+// the randomized BoringSSL ML-DSA-44 algorithm.
+// Output buffers must not alias each other or any input buffer.
+tlvtool_bssl_status tlvtool_bssl_mldsa44_sign(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES], const uint8_t* msg,
+    size_t msg_len, uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
+    uint8_t out_sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES]);
+
+// Verifies an encoded 2420-byte ML-DSA-44 `sig` over a 64-byte `mu` against
+// the encoded 1312-byte public key `pk`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if invalid
+// or key cannot be parsed, and TLVTOOL_BSSL_ERR (-1) on internal error.
+tlvtool_bssl_status tlvtool_bssl_mldsa44_verify_mu(
+    const uint8_t pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
+    const uint8_t sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES],
+    const uint8_t mu[TLVTOOL_BSSL_MLDSA44_MU_BYTES]);
+
+// Verifies an encoded 2420-byte ML-DSA-44 `sig` over raw `msg` (empty context)
+// against the encoded 1312-byte public key `pk`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if invalid
+// or key cannot be parsed, and TLVTOOL_BSSL_ERR (-1) on internal error.
+tlvtool_bssl_status tlvtool_bssl_mldsa44_verify(
+    const uint8_t pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
+    const uint8_t sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES], const uint8_t* msg,
+    size_t msg_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // TOOLS_TLVTOOL_SRC_BSSL_WRAPPER_H_
