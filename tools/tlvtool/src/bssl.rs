@@ -23,6 +23,10 @@ use crate::crypto::MLDSA44_MU_BYTES;
 use crate::crypto::MLDSA44_PRIVATE_SEED_BYTES;
 use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
 use crate::crypto::MLDSA44_SIGNATURE_LEN;
+use crate::crypto::P256_PUBLIC_KEY_LEN;
+use crate::crypto::P256_SIGNATURE_LEN;
+use crate::crypto::P256PairLe;
+use alloc::vec;
 use alloc::vec::Vec;
 use anyhow::Result;
 use anyhow::anyhow;
@@ -31,6 +35,16 @@ use core::ops::Deref;
 use core::ops::DerefMut;
 use core::sync::atomic::Ordering;
 use core::sync::atomic::compiler_fence;
+use openprot_imgdesc::HashAlgorithm;
+
+// LINT.IfChange(bssl_hash_algs)
+const HASH_ALG_SHA2_256: c_int = 1;
+const HASH_ALG_SHA2_384: c_int = 2;
+const HASH_ALG_SHA2_512: c_int = 3;
+const HASH_ALG_SHA3_256: c_int = 4;
+const HASH_ALG_SHA3_384: c_int = 5;
+const HASH_ALG_SHA3_512: c_int = 6;
+// LINT.ThenChange(//tools/tlvtool/src/bssl_wrapper.h)
 
 // LINT.IfChange(bssl_status)
 const BSSL_STATUS_ERR: c_int = -1;
@@ -171,6 +185,39 @@ unsafe extern "C" {
         msg_len: usize,
     ) -> c_int;
 
+    fn tlvtool_bssl_p256_public_from_private(priv_be: *const u8, out_pub_xy_be: *mut u8) -> c_int;
+    fn tlvtool_bssl_p256_sign_p1363(
+        priv_be: *const u8,
+        digest: *const u8,
+        out_sig_rs_be: *mut u8,
+        out_pub_xy_be: *mut u8,
+    ) -> c_int;
+    fn tlvtool_bssl_p256_verify_p1363(
+        pub_xy_be: *const u8,
+        digest: *const u8,
+        sig_rs_be: *const u8,
+    ) -> c_int;
+    fn tlvtool_bssl_p256_validate_public_key(pub_xy_be: *const u8) -> c_int;
+    fn tlvtool_bssl_p256_validate_sig_scalars(sig_rs_be: *const u8) -> c_int;
+    fn tlvtool_bssl_p256_parse_private_key_der(
+        der: *const u8,
+        der_len: usize,
+        out_priv_be: *mut u8,
+    ) -> c_int;
+    fn tlvtool_bssl_p256_parse_der_sig(
+        der: *const u8,
+        der_len: usize,
+        out_sig_rs_be: *mut u8,
+    ) -> c_int;
+
+    fn tlvtool_bssl_hash_slices(
+        alg: c_int,
+        slices: *const *const u8,
+        lens: *const usize,
+        num_slices: usize,
+        out_digest: *mut u8,
+        out_len: usize,
+    ) -> c_int;
 }
 
 /// Returns a C-safe `(ptr, len)` pair where empty slices map to `(NULL, 0)` so
@@ -181,6 +228,31 @@ fn slice_ptr_len(slice: &[u8]) -> (*const u8, usize) {
     } else {
         (slice.as_ptr(), slice.len())
     }
+}
+
+/// Splits a 64-byte big-endian `A || B` buffer into OpenPRoT little-endian `(a_le, b_le)`.
+fn pair_be_to_le(buf: &[u8; 64]) -> ([u8; 32], [u8; 32]) {
+    let mut a_le = [0u8; 32];
+    let mut b_le = [0u8; 32];
+    for (dst, &src) in a_le.iter_mut().zip(buf.iter().take(32).rev()) {
+        *dst = src;
+    }
+    for (dst, &src) in b_le.iter_mut().zip(buf.iter().skip(32).rev()) {
+        *dst = src;
+    }
+    (a_le, b_le)
+}
+
+/// Concatenates OpenPRoT little-endian `(a_le, b_le)` into big-endian `A || B`.
+fn pair_le_to_be(a_le: &[u8; 32], b_le: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (dst, &src) in out.iter_mut().take(32).zip(a_le.iter().rev()) {
+        *dst = src;
+    }
+    for (dst, &src) in out.iter_mut().skip(32).zip(b_le.iter().rev()) {
+        *dst = src;
+    }
+    out
 }
 
 pub(crate) fn mldsa44_pub_from_seed(
@@ -285,6 +357,158 @@ pub(crate) fn mldsa44_verify(
     // `msg_len` bytes (or null when `msg_len == 0`).
     let rc = unsafe { tlvtool_bssl_mldsa44_verify(pk.as_ptr(), sig.as_ptr(), msg_ptr, msg_len) };
     map_verify_status(rc)
+}
+
+pub(crate) fn p256_public_from_private(private_scalar_be: &[u8; 32]) -> Result<P256PairLe> {
+    let mut pub_xy_be = [0u8; P256_PUBLIC_KEY_LEN];
+    // SAFETY: `private_scalar_be` (32B) and `pub_xy_be` (64B) are valid, non-aliasing buffers.
+    let rc = unsafe {
+        tlvtool_bssl_p256_public_from_private(private_scalar_be.as_ptr(), pub_xy_be.as_mut_ptr())
+    };
+    if rc == BSSL_STATUS_OK {
+        Ok(pair_be_to_le(&pub_xy_be))
+    } else if rc == BSSL_STATUS_INVALID {
+        Err(anyhow!("P-256 private key scalar out of range [1, n-1]"))
+    } else {
+        Err(anyhow!(BsslBackendError))
+    }
+}
+
+pub(crate) fn p256_sign(
+    private_scalar_be: &[u8; 32],
+    digest: &[u8; 32],
+) -> Result<(P256PairLe, P256PairLe)> {
+    let mut sig_rs_be = [0u8; P256_SIGNATURE_LEN];
+    let mut pub_xy_be = [0u8; P256_PUBLIC_KEY_LEN];
+    // SAFETY: `private_scalar_be` (32B), `digest` (32B), `sig_rs_be` (64B), and `pub_xy_be`
+    // (64B) are valid, non-aliasing buffers.
+    let rc = unsafe {
+        tlvtool_bssl_p256_sign_p1363(
+            private_scalar_be.as_ptr(),
+            digest.as_ptr(),
+            sig_rs_be.as_mut_ptr(),
+            pub_xy_be.as_mut_ptr(),
+        )
+    };
+    if rc == BSSL_STATUS_OK {
+        Ok((pair_be_to_le(&sig_rs_be), pair_be_to_le(&pub_xy_be)))
+    } else {
+        Err(anyhow!("BoringSSL ECDSA P-256 signing failed"))
+    }
+}
+
+pub(crate) fn p256_verify_le(
+    pub_x_le: &[u8; 32],
+    pub_y_le: &[u8; 32],
+    digest: &[u8; 32],
+    sig_r_le: &[u8; 32],
+    sig_s_le: &[u8; 32],
+) -> core::result::Result<bool, BsslBackendError> {
+    let pub_xy_be = pair_le_to_be(pub_x_le, pub_y_le);
+    let sig_rs_be = pair_le_to_be(sig_r_le, sig_s_le);
+    // SAFETY: `pub_xy_be` (64B), `digest` (32B), and `sig_rs_be` (64B) are valid buffers.
+    let rc = unsafe {
+        tlvtool_bssl_p256_verify_p1363(pub_xy_be.as_ptr(), digest.as_ptr(), sig_rs_be.as_ptr())
+    };
+    map_verify_status(rc)
+}
+
+pub(crate) fn p256_validate_public_key(
+    pub_xy_be: &[u8; P256_PUBLIC_KEY_LEN],
+) -> core::result::Result<bool, BsslBackendError> {
+    // SAFETY: `pub_xy_be` is a valid 64-byte buffer.
+    let rc = unsafe { tlvtool_bssl_p256_validate_public_key(pub_xy_be.as_ptr()) };
+    map_verify_status(rc)
+}
+
+pub(crate) fn p256_validate_sig_scalars(
+    sig_rs_be: &[u8; P256_SIGNATURE_LEN],
+) -> core::result::Result<bool, BsslBackendError> {
+    // SAFETY: `sig_rs_be` is a valid 64-byte buffer.
+    let rc = unsafe { tlvtool_bssl_p256_validate_sig_scalars(sig_rs_be.as_ptr()) };
+    map_verify_status(rc)
+}
+
+pub(crate) fn p256_parse_private_key_der(
+    der: &[u8],
+) -> core::result::Result<Option<ZeroizingBytes<32>>, BsslBackendError> {
+    if der.is_empty() {
+        return Ok(None);
+    }
+    let mut out = ZeroizingBytes::new([0u8; 32]);
+    // SAFETY: `der` is non-empty and valid for `der.len()` bytes; `out` is 32 valid bytes.
+    let rc = unsafe {
+        tlvtool_bssl_p256_parse_private_key_der(der.as_ptr(), der.len(), out.as_mut_ptr())
+    };
+    match rc {
+        BSSL_STATUS_OK => Ok(Some(out)),
+        BSSL_STATUS_INVALID => Ok(None),
+        _ => Err(BsslBackendError),
+    }
+}
+
+type P256PairBe = ([u8; 32], [u8; 32]);
+
+pub(crate) fn p256_parse_der_sig(
+    der: &[u8],
+) -> core::result::Result<Option<P256PairBe>, BsslBackendError> {
+    if der.is_empty() {
+        return Ok(None);
+    }
+    let mut rs_be = [0u8; P256_SIGNATURE_LEN];
+    // SAFETY: `der` is non-empty and valid for `der.len()` bytes; `rs_be` is 64 valid bytes.
+    let rc =
+        unsafe { tlvtool_bssl_p256_parse_der_sig(der.as_ptr(), der.len(), rs_be.as_mut_ptr()) };
+    match rc {
+        BSSL_STATUS_OK => Ok(Some(crate::crypto::split_halves(&rs_be))),
+        BSSL_STATUS_INVALID => Ok(None),
+        _ => Err(BsslBackendError),
+    }
+}
+
+pub(crate) fn hash_slices(alg: HashAlgorithm, slices: &[&[u8]]) -> Result<Vec<u8>> {
+    let (alg_id, out_len) = match alg {
+        HashAlgorithm::Sha2_256 => (HASH_ALG_SHA2_256, 32usize),
+        HashAlgorithm::Sha2_384 => (HASH_ALG_SHA2_384, 48usize),
+        HashAlgorithm::Sha2_512 => (HASH_ALG_SHA2_512, 64usize),
+        HashAlgorithm::Sha3_256 => (HASH_ALG_SHA3_256, 32usize),
+        HashAlgorithm::Sha3_384 => (HASH_ALG_SHA3_384, 48usize),
+        HashAlgorithm::Sha3_512 => (HASH_ALG_SHA3_512, 64usize),
+    };
+
+    let mut ptrs: Vec<*const u8> = Vec::with_capacity(slices.len());
+    let mut lens: Vec<usize> = Vec::with_capacity(slices.len());
+    for &slice in slices {
+        let (ptr, len) = slice_ptr_len(slice);
+        ptrs.push(ptr);
+        lens.push(len);
+    }
+
+    let mut out = vec![0u8; out_len];
+    let (ptrs_ptr, lens_ptr) = if slices.is_empty() {
+        (core::ptr::null(), core::ptr::null())
+    } else {
+        (ptrs.as_ptr(), lens.as_ptr())
+    };
+
+    // SAFETY: `ptrs_ptr` and `lens_ptr` are valid for `slices.len()` entries (or null when
+    // empty), each non-empty `ptrs[i]` points to `lens[i]` valid bytes for the duration of
+    // this call, and `out` has exact length `out_len`.
+    let rc = unsafe {
+        tlvtool_bssl_hash_slices(
+            alg_id,
+            ptrs_ptr,
+            lens_ptr,
+            slices.len(),
+            out.as_mut_ptr(),
+            out_len,
+        )
+    };
+    if rc == BSSL_STATUS_OK {
+        Ok(out)
+    } else {
+        Err(anyhow!("BoringSSL digest computation failed for {alg:?}"))
+    }
 }
 
 #[cfg(test)]

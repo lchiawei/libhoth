@@ -58,6 +58,7 @@ pub use openprot_sha256_sw::Sha256;
 pub use openprot_sha256_sw::sha256;
 
 /// Length of an ML-DSA-44 private seed, in bytes.
+// LINT.IfChange(bssl_wire_sizes)
 pub const MLDSA44_PRIVATE_SEED_BYTES: usize = 32;
 
 /// Length of an ML-DSA-44 message representative `mu`, in bytes.
@@ -74,6 +75,10 @@ pub const P256_PUBLIC_KEY_LEN: usize = 64;
 
 /// Length of a raw P-256 signature (`r || s`), in bytes.
 pub const P256_SIGNATURE_LEN: usize = 64;
+// LINT.ThenChange(//tools/tlvtool/src/bssl_wrapper.h)
+
+/// Pair of 32-byte little-endian P-256 field elements (`(x_le, y_le)` or `(r_le, s_le)`).
+pub type P256PairLe = ([u8; 32], [u8; 32]);
 
 /// Length of an SLH-DSA-SHA2-128s public key (`PK.seed || PK.root`), in bytes.
 pub const SLHDSA128S_PUBLIC_KEY_LEN: usize = 32;
@@ -335,7 +340,7 @@ fn der_unsigned(value: &[u8]) -> Option<&[u8]> {
 // -----------------------------------------------------------------------------
 
 /// Splits a 64-byte `a || b` buffer into its two 32-byte halves.
-fn split_halves(data: &[u8; 64]) -> ([u8; 32], [u8; 32]) {
+pub(crate) fn split_halves(data: &[u8; 64]) -> ([u8; 32], [u8; 32]) {
     let mut a = [0u8; 32];
     let mut b = [0u8; 32];
     for (dst, &src) in a.iter_mut().zip(data.iter().take(32)) {
@@ -367,41 +372,61 @@ fn uncompressed_point(data: &[u8]) -> Option<([u8; 32], [u8; 32])> {
     Some(split_halves(point))
 }
 
-/// Parses a P-256 public key into its big-endian `(x, y)` coordinates.
+/// Parses a P-256 public key into its big-endian `(x, y)` coordinates, verifying
+/// the point lies on the NIST P-256 curve (not at infinity).
 pub fn parse_p256_public_key(data: &[u8]) -> Result<([u8; 32], [u8; 32])> {
     // Bare `X || Y`, with no SEC1 point prefix.
     if let Ok(xy) = <&[u8; P256_PUBLIC_KEY_LEN]>::try_from(data) {
+        ensure!(
+            crate::bssl::p256_validate_public_key(xy)
+                .context("BoringSSL failed while validating P-256 public key")?,
+            "P-256 public key point is not on the prime256v1 curve"
+        );
         return Ok(split_halves(xy));
     }
     // A bare SEC1 point, binary DER/SPKI wrapping one, or PEM of either.
-    raw_or_pem(data, uncompressed_point).context("Unrecognized P-256 public key encoding")
+    let (x, y) =
+        raw_or_pem(data, uncompressed_point).context("Unrecognized P-256 public key encoding")?;
+    let mut xy = [0u8; P256_PUBLIC_KEY_LEN];
+    xy[..32].copy_from_slice(&x);
+    xy[32..].copy_from_slice(&y);
+    ensure!(
+        crate::bssl::p256_validate_public_key(&xy)
+            .context("BoringSSL failed while validating P-256 public key")?,
+        "P-256 public key point is not on the prime256v1 curve"
+    );
+    Ok((x, y))
 }
 
-/// Parses a P-256 signature into its big-endian `(r, s)` scalars.
+/// Parses a P-256 signature from ASN.1 DER or raw 64-byte big-endian `r || s`,
+/// returning big-endian `(r, s)` scalars validated in `[1, n - 1]`.
 pub fn parse_p256_signature(data: &[u8]) -> Result<([u8; 32], [u8; 32])> {
     if let Ok(rs) = <&[u8; P256_SIGNATURE_LEN]>::try_from(data) {
+        // A 64-byte input can be either a raw IEEE P1363 signature (`r || s`)
+        // or a 64-byte ASN.1 DER `ECDSA-Sig-Value` (`0x30 0x3e ...`). Try
+        // strict DER first when the header matches, and fall back to raw P1363
+        // if DER parsing rejects it (since ~1/65536 random `r` values start
+        // with `0x30 0x3e`).
+        if rs[0] == DER_SEQUENCE
+            && rs[1] == 0x3e
+            && let Some(parsed) = crate::bssl::p256_parse_der_sig(data)
+                .context("BoringSSL failed while parsing DER P-256 signature")?
+        {
+            return Ok(parsed);
+        }
+        ensure!(
+            crate::bssl::p256_validate_sig_scalars(rs)
+                .context("BoringSSL failed while validating P-256 signature scalars")?,
+            "P-256 signature scalars r and s must be in [1, n - 1]"
+        );
         return Ok(split_halves(rs));
     }
-    parse_der_signature(data).context("Expected 64-byte raw or DER P-256 signature")
-}
-
-/// Parses a DER `SEQUENCE { INTEGER r, INTEGER s }` ECDSA signature.
-fn parse_der_signature(data: &[u8]) -> Option<([u8; 32], [u8; 32])> {
-    let seq = der_expect(data, &mut 0, DER_SEQUENCE)?;
-    let mut pos = 0;
-    let r = pad_to_32(der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?)?)?;
-    let s = pad_to_32(der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?)?)?;
-    Some((r, s))
-}
-
-/// Left-pads a big-endian integer of at most 32 bytes to exactly 32.
-fn pad_to_32(bytes: &[u8]) -> Option<[u8; 32]> {
-    if bytes.len() > 32 {
-        return None;
+    if data.first() == Some(&DER_SEQUENCE) {
+        return crate::bssl::p256_parse_der_sig(data)
+            .context("BoringSSL failed while parsing DER P-256 signature")?
+            .context("Invalid DER-encoded P-256 signature");
     }
-    let mut out = [0u8; 32];
-    out[32 - bytes.len()..].copy_from_slice(bytes);
-    Some(out)
+    Err(anyhow!("Expected 64-byte raw or DER P-256 signature"))
 }
 
 // -----------------------------------------------------------------------------
@@ -650,6 +675,99 @@ pub fn mldsa44_verify(
 }
 
 // -----------------------------------------------------------------------------
+// NIST P-256 (ECDSA via BoringSSL IEEE P1363)
+// -----------------------------------------------------------------------------
+
+fn validate_p256_scalar_be(scalar_be: ZeroizingBytes<32>) -> Result<ZeroizingBytes<32>> {
+    let _ = crate::bssl::p256_public_from_private(&scalar_be)?;
+    Ok(scalar_be)
+}
+
+/// Parses a P-256 private key from:
+/// - 32-byte raw big-endian scalar
+/// - SEC1 DER (`ECPrivateKey` with `prime256v1` curve OID)
+/// - PKCS#8 DER (`PrivateKeyInfo` with `prime256v1` curve OID)
+/// - PEM-armoured SEC1 / PKCS#8 / hex private key
+pub fn parse_p256_private_key(data: &[u8]) -> Result<ZeroizingBytes<32>> {
+    if data.len() == 32 {
+        let mut raw = ZeroizingBytes::new([0u8; 32]);
+        raw.copy_from_slice(data);
+        return validate_p256_scalar_be(raw);
+    }
+    if let Some(scalar) = crate::bssl::p256_parse_private_key_der(data)
+        .context("BoringSSL failed while parsing P-256 private key DER")?
+    {
+        return Ok(scalar);
+    }
+    if let Some(decoded) = decode_pem_or_hex_secret(data) {
+        if decoded.len() == 32 {
+            let mut raw = ZeroizingBytes::new([0u8; 32]);
+            raw.copy_from_slice(decoded.as_slice());
+            return validate_p256_scalar_be(raw);
+        }
+        if let Some(scalar) = crate::bssl::p256_parse_private_key_der(decoded.as_slice())
+            .context("BoringSSL failed while parsing P-256 private key DER")?
+        {
+            return Ok(scalar);
+        }
+    }
+    Err(anyhow!(
+        "Unrecognized P-256 private key encoding (expected 32-byte scalar, SEC1 DER/PEM, or PKCS#8 DER/PEM)"
+    ))
+}
+
+/// Derives the OpenPRoT little-endian public key coordinates `(x_le, y_le)` from a
+/// 32-byte big-endian private scalar `private_scalar_be`.
+pub fn p256_public_from_private(private_scalar_be: &[u8; 32]) -> Result<P256PairLe> {
+    crate::bssl::p256_public_from_private(private_scalar_be)
+}
+
+/// Signs a 32-byte SHA-256 `hash` using `private_scalar_be` via BoringSSL
+/// randomized `ECDSA_sign_p1363`, returning OpenPRoT little-endian signature
+/// components `(r_le, s_le)` and public key `(x_le, y_le)`.
+pub fn p256_sign(
+    private_scalar_be: &[u8; 32],
+    hash: &[u8; 32],
+) -> Result<(P256PairLe, P256PairLe)> {
+    crate::bssl::p256_sign(private_scalar_be, hash)
+}
+
+/// Verifies an OpenPRoT little-endian ECDSA P-256 signature `(sig_r_le, sig_s_le)` over
+/// a 32-byte SHA-256 `hash` using little-endian public key coordinates `(pub_x_le, pub_y_le)`.
+pub fn p256_verify_le(
+    pub_x_le: &[u8; 32],
+    pub_y_le: &[u8; 32],
+    hash: &[u8; 32],
+    sig_r_le: &[u8; 32],
+    sig_s_le: &[u8; 32],
+) -> core::result::Result<bool, BsslBackendError> {
+    crate::bssl::p256_verify_le(pub_x_le, pub_y_le, hash, sig_r_le, sig_s_le)
+}
+
+// -----------------------------------------------------------------------------
+// FIPS 180-4 SHA-2 & FIPS 202 SHA-3 Multi-Slice Digests (via BoringSSL EVP)
+// -----------------------------------------------------------------------------
+
+pub fn sha384_slices(slices: &[&[u8]]) -> Result<[u8; 48]> {
+    let digest = crate::bssl::hash_slices(openprot_imgdesc::HashAlgorithm::Sha2_384, slices)?;
+    digest
+        .try_into()
+        .map_err(|_| anyhow!("Unexpected SHA-384 digest length"))
+}
+
+pub fn sha512_slices(slices: &[&[u8]]) -> Result<[u8; 64]> {
+    let digest = crate::bssl::hash_slices(openprot_imgdesc::HashAlgorithm::Sha2_512, slices)?;
+    digest
+        .try_into()
+        .map_err(|_| anyhow!("Unexpected SHA-512 digest length"))
+}
+
+/// Computes a multi-slice digest using any supported `HashAlgorithm`.
+pub fn hash_slices(alg: openprot_imgdesc::HashAlgorithm, slices: &[&[u8]]) -> Result<Vec<u8>> {
+    crate::bssl::hash_slices(alg, slices)
+}
+
+// -----------------------------------------------------------------------------
 // RSA Public Key Parsing
 // -----------------------------------------------------------------------------
 
@@ -891,6 +1009,38 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
         assert_eq!(hex_str, "0123456789abcdef");
         assert_eq!(from_hex(&hex_str).unwrap(), data);
         assert_eq!(from_hex("0x0123456789abcdef").unwrap(), data);
+        assert_eq!(from_hex("0X0123456789abcdef").unwrap(), data);
+        // Repeated hex prefixes must be rejected.
+        assert!(from_hex("0x0x0123").is_err());
+        assert!(from_hex("0x0X0123").is_err());
+    }
+
+    #[test]
+    fn test_decode_pem_or_hex_validates_armor() {
+        let valid_pem = "-----BEGIN FOO-----\nAQIDBAU=\n-----END FOO-----\n";
+        assert_eq!(
+            decode_pem_or_hex(valid_pem.as_bytes()).unwrap(),
+            vec![1, 2, 3, 4, 5]
+        );
+        // Mismatched BEGIN/END labels must fail.
+        let mismatched = "-----BEGIN FOO-----\nAQIDBAU=\n-----END BAR-----\n";
+        assert!(decode_pem_or_hex(mismatched.as_bytes()).is_none());
+        // Missing END line must fail.
+        let missing_end = "-----BEGIN FOO-----\nAQIDBAU=\n";
+        assert!(decode_pem_or_hex(missing_end.as_bytes()).is_none());
+        // Extra armor line inside body must fail.
+        let extra = "-----BEGIN FOO-----\n-----BEGIN BAR-----\nAQIDBAU=\n-----END FOO-----\n";
+        assert!(decode_pem_or_hex(extra.as_bytes()).is_none());
+        // PEM-armoured hex (valid hex characters) must be decoded strictly as base64, not hex.
+        let pem_hex = "-----BEGIN FOO-----\n01020304\n-----END FOO-----\n";
+        assert_eq!(
+            decode_pem_or_hex(pem_hex.as_bytes()).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode("01020304")
+                .unwrap()
+        );
+        let pem_non_b64_hex = "-----BEGIN FOO-----\n010203\n-----END FOO-----\n";
+        assert!(decode_pem_or_hex(pem_non_b64_hex.as_bytes()).is_none());
     }
 
     #[test]
@@ -919,15 +1069,28 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
 
     #[test]
     fn test_p256_key_parsing() {
-        let mut raw_64 = vec![0x11u8; 32];
-        raw_64.extend_from_slice(&[0x22u8; 32]);
+        // Valid P-256 generator point G (big-endian).
+        let gx =
+            from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296").unwrap();
+        let gy =
+            from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5").unwrap();
+        let mut raw_64 = gx.clone();
+        raw_64.extend_from_slice(&gy);
         let (x, y) = parse_p256_public_key(&raw_64).unwrap();
-        assert_eq!(x, [0x11u8; 32]);
-        assert_eq!(y, [0x22u8; 32]);
+        assert_eq!(x.as_slice(), gx.as_slice());
+        assert_eq!(y.as_slice(), gy.as_slice());
 
         let mut raw_65 = vec![0x04u8];
         raw_65.extend_from_slice(&raw_64);
         assert_eq!(parse_p256_public_key(&raw_65).unwrap(), (x, y));
+
+        // Off-curve raw 64B and uncompressed 65B points must be rejected.
+        let mut off_curve_64 = raw_64.clone();
+        off_curve_64[63] ^= 0x01;
+        assert!(parse_p256_public_key(&off_curve_64).is_err());
+        let mut off_curve_65 = vec![0x04u8];
+        off_curve_65.extend_from_slice(&off_curve_64);
+        assert!(parse_p256_public_key(&off_curve_65).is_err());
 
         // A real SPKI PEM: x starts 0x0580 24e0 (see the DER dump of the same key).
         let (x, _) = parse_p256_public_key(P256_SPKI_PEM.as_bytes()).unwrap();
@@ -968,6 +1131,19 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
         spki.extend_from_slice(&raw_pk);
         assert_eq!(parse_mldsa44_public_key(&spki).unwrap(), raw_pk[..]);
 
+        // Wrong SPKI OID (ML-DSA-65: last byte 0x12 instead of 0x11) must be rejected.
+        let mut wrong_oid_spki = spki.clone();
+        wrong_oid_spki[16] = 0x12;
+        assert!(parse_mldsa44_public_key(&wrong_oid_spki).is_err());
+
+        // Unexpected NULL parameter inside AlgorithmIdentifier must be rejected.
+        let mut spki_with_null = vec![0x30, 0x82, 0x05, 0x34, 0x30, 0x0d];
+        spki_with_null.extend_from_slice(&MLDSA44_OID_DER);
+        spki_with_null.extend_from_slice(&[0x05, 0x00]);
+        spki_with_null.extend_from_slice(&[0x03, 0x82, 0x05, 0x21, 0x00]);
+        spki_with_null.extend_from_slice(&raw_pk);
+        assert!(parse_mldsa44_public_key(&spki_with_null).is_err());
+
         assert!(parse_mldsa44_public_key(&[0u8; 16]).is_err());
     }
 
@@ -981,6 +1157,21 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
             parse_slhdsa128s_public_key(&from_raw_pem).unwrap(),
             from_raw_pem
         );
+
+        // Pure id-slh-dsa-sha2-128s OID (2.16.840.1.101.3.4.3.20) is accepted.
+        let mut pure_spki = vec![0x30, 0x30, 0x30, 0x0b];
+        pure_spki.extend_from_slice(&SLHDSA128S_OID_DER);
+        pure_spki.extend_from_slice(&[0x03, 0x21, 0x00]);
+        pure_spki.extend_from_slice(&from_raw_pem);
+        assert_eq!(
+            parse_slhdsa128s_public_key(&pure_spki).unwrap(),
+            from_raw_pem
+        );
+
+        // Wrong OID (e.g. SLH-DSA-SHA2-128f: 0x15) must be rejected.
+        let mut wrong_oid = pure_spki.clone();
+        wrong_oid[14] = 0x15;
+        assert!(parse_slhdsa128s_public_key(&wrong_oid).is_err());
 
         assert!(parse_slhdsa128s_public_key(&[0u8; 16]).is_err());
     }
@@ -1081,6 +1272,58 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
         let (r, s) = parse_p256_signature(&raw_sig).unwrap();
         assert_eq!(r, [0x33u8; 32]);
         assert_eq!(s, [0x44u8; 32]);
+
+        // A valid raw 64-byte signature whose random `r` happens to begin with
+        // `0x30 0x3e` (~1/65536 probability) must NOT be rejected when DER fails.
+        let mut raw_303e = vec![0x30u8; 64];
+        raw_303e[1] = 0x3e;
+        let (r_303e, s_303e) = parse_p256_signature(&raw_303e).unwrap();
+        assert_eq!(r_303e[0], 0x30);
+        assert_eq!(r_303e[1], 0x3e);
+        assert_eq!(s_303e, [0x30u8; 32]);
+
+        // A genuine 64-byte DER ECDSA-Sig-Value (`0x30 0x3e 0x02 0x1d ... 0x02 0x1d ...`)
+        // is still parsed as DER rather than raw 64-byte P1363.
+        let mut real_der_64 = vec![0x30, 0x3e, 0x02, 0x1d];
+        real_der_64.extend_from_slice(&[0x11u8; 29]);
+        real_der_64.extend_from_slice(&[0x02, 0x1d]);
+        real_der_64.extend_from_slice(&[0x22u8; 29]);
+        assert_eq!(real_der_64.len(), 64);
+        let (der_r, der_s) = parse_p256_signature(&real_der_64).unwrap();
+        assert_eq!(&der_r[..3], &[0, 0, 0]);
+        assert_eq!(&der_r[3..], &[0x11u8; 29]);
+        assert_eq!(&der_s[..3], &[0, 0, 0]);
+        assert_eq!(&der_s[3..], &[0x22u8; 29]);
+
+        // A 64-byte `[0x30, 0x3e, ...]` buffer that is invalid DER AND has raw `s == 0` fails.
+        let mut bad_303e = vec![0x30u8; 32];
+        bad_303e[1] = 0x3e;
+        bad_303e.extend_from_slice(&[0u8; 32]);
+        assert!(parse_p256_signature(&bad_303e).is_err());
+
+        // Valid raw 64-byte signature whose random `r` starts with `0x30` (non-DER length) succeeds.
+        let mut raw_leading_30 = vec![0x30u8; 32];
+        raw_leading_30.extend_from_slice(&[0x44u8; 32]);
+        assert_eq!(
+            parse_p256_signature(&raw_leading_30).unwrap(),
+            ([0x30u8; 32], [0x44u8; 32])
+        );
+
+        // Zero and >= n scalars must be rejected for raw 64-byte signatures.
+        let order_n =
+            from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").unwrap();
+        let mut r_zero = vec![0u8; 32];
+        r_zero.extend_from_slice(&[0x01u8; 32]);
+        assert!(parse_p256_signature(&r_zero).is_err());
+        let mut s_zero = vec![0x01u8; 32];
+        s_zero.extend_from_slice(&[0u8; 32]);
+        assert!(parse_p256_signature(&s_zero).is_err());
+        let mut r_eq_n = order_n.clone();
+        r_eq_n.extend_from_slice(&[0x01u8; 32]);
+        assert!(parse_p256_signature(&r_eq_n).is_err());
+        let mut s_eq_n = vec![0x01u8; 32];
+        s_eq_n.extend_from_slice(&order_n);
+        assert!(parse_p256_signature(&s_eq_n).is_err());
     }
 
     #[test]
@@ -1092,11 +1335,36 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
         assert_eq!(s[31], 0x02);
         assert_eq!(r[..31], [0u8; 31]);
 
-        // A 33-byte sign-padded INTEGER is accepted and the pad dropped.
+        // A valid high-bit 32-byte scalar (n - 1) with DER sign padding is accepted.
+        let n_minus_1 =
+            from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550").unwrap();
         let mut padded = vec![0x30, 0x26, 0x02, 0x21, 0x00];
-        padded.extend_from_slice(&[0xff; 32]);
+        padded.extend_from_slice(&n_minus_1);
         padded.extend_from_slice(&[0x02, 0x01, 0x02]);
-        assert_eq!(parse_p256_signature(&padded).unwrap().0, [0xff; 32]);
+        assert_eq!(
+            parse_p256_signature(&padded).unwrap().0.as_slice(),
+            n_minus_1.as_slice()
+        );
+
+        // DER signatures with r == 0, s == 0, r == n, or s == n must be rejected.
+        assert!(parse_p256_signature(&[0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x02]).is_err());
+        assert!(parse_p256_signature(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00]).is_err());
+        let order_n =
+            from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").unwrap();
+        let mut der_r_eq_n = vec![0x30, 0x26, 0x02, 0x21, 0x00];
+        der_r_eq_n.extend_from_slice(&order_n);
+        der_r_eq_n.extend_from_slice(&[0x02, 0x01, 0x02]);
+        assert!(parse_p256_signature(&der_r_eq_n).is_err());
+        let mut der_s_eq_n = vec![0x30, 0x26, 0x02, 0x01, 0x02, 0x02, 0x21, 0x00];
+        der_s_eq_n.extend_from_slice(&order_n);
+        assert!(parse_p256_signature(&der_s_eq_n).is_err());
+
+        // Empty DER INTEGER value, negative DER INTEGER, and trailing garbage are rejected.
+        assert!(parse_p256_signature(&[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01]).is_err());
+        assert!(parse_p256_signature(&[0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01]).is_err());
+        assert!(
+            parse_p256_signature(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x00]).is_err()
+        );
     }
 
     #[test]
@@ -1120,9 +1388,17 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
 
     #[test]
     fn test_key_material_matches_firmware_fingerprint() {
-        // P-256: the fingerprint covers the little-endian words the device sees.
-        let x: [u8; 32] = core::array::from_fn(|i| i as u8);
-        let y: [u8; 32] = core::array::from_fn(|i| 0x40 + i as u8);
+        // P-256: use NIST P-256 generator point G; fingerprint covers little-endian words.
+        let x: [u8; 32] =
+            from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let y: [u8; 32] =
+            from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+                .unwrap()
+                .try_into()
+                .unwrap();
         let mut raw = x.to_vec();
         raw.extend_from_slice(&y);
         let km = KeyMaterial::parse(Algorithm::P256, KeyBytes::Single(&raw)).unwrap();
@@ -1326,6 +1602,157 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
     }
 
     #[test]
+    fn test_nist_fips_180_4_and_fips_202_hash_vectors() {
+        use openprot_imgdesc::HashAlgorithm;
+
+        let msg_56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let msg_112 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let msg_200 = [b'a'; 200];
+
+        // FIPS 180-4 SHA-256 official vectors (including empty and zero slices):
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_256, &[]).unwrap()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_256, &[b"", b"abc", b""]).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // FIPS 180-4 SHA-384 official vectors:
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_384, &[b""]).unwrap()),
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        );
+        assert_eq!(
+            to_hex(&sha384_slices(&[b"abc"]).unwrap()),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_384, &[msg_56]).unwrap()),
+            "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_384, &[msg_112]).unwrap()),
+            "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+        );
+        assert_eq!(
+            to_hex(
+                &hash_slices(
+                    HashAlgorithm::Sha2_384,
+                    &[&msg_200[..73], &msg_200[73..140], &msg_200[140..]]
+                )
+                .unwrap()
+            ),
+            "0691b6e978614b67d60557b2a2cddd53406508522efa21c624dbbfa8ab6e726d5c586b489c7c09f24109a64c10211d48"
+        );
+
+        // FIPS 180-4 SHA-512 official vectors:
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_512, &[b""]).unwrap()),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        );
+        assert_eq!(
+            to_hex(&sha512_slices(&[b"abc"]).unwrap()),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_512, &[msg_56]).unwrap()),
+            "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_512, &[msg_112]).unwrap()),
+            "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+        );
+        assert_eq!(
+            to_hex(
+                &hash_slices(
+                    HashAlgorithm::Sha2_512,
+                    &[&msg_200[..60], &msg_200[60..130], &msg_200[130..]]
+                )
+                .unwrap()
+            ),
+            "4b11459c33f52a22ee8236782714c150a3b2c60994e9acee17fe68947a3e6789f31e7668394592da7bef827cddca88c4e6f86e4df7ed1ae6cba71f3e98faee9f"
+        );
+
+        // FIPS 202 SHA3-256 official vectors:
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_256, &[b""]).unwrap()),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_256, &[b"abc"]).unwrap()),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_256, &[msg_56]).unwrap()),
+            "41c0dba2a9d6240849100376a8235e2c82e1b9998a999e21db32dd97496d3376"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_256, &[msg_112]).unwrap()),
+            "916f6061fe879741ca6469b43971dfdb28b1a32dc36cb3254e812be27aad1d18"
+        );
+        assert_eq!(
+            to_hex(
+                &hash_slices(HashAlgorithm::Sha3_256, &[&msg_200[..100], &msg_200[100..]]).unwrap()
+            ),
+            "cce34485baf2bf2aca99b94833892a4f52896d3d153f7b840cc4f9fe695f1387"
+        );
+
+        // FIPS 202 SHA3-384 official vectors:
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_384, &[b""]).unwrap()),
+            "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_384, &[b"abc"]).unwrap()),
+            "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_384, &[msg_56]).unwrap()),
+            "991c665755eb3a4b6bbdfb75c78a492e8c56a22c5c4d7e429bfdbc32b9d4ad5aa04a1f076e62fea19eef51acd0657c22"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_384, &[msg_112]).unwrap()),
+            "79407d3b5916b59c3e30b09822974791c313fb9ecc849e406f23592d04f625dc8c709b98b43b3852b337216179aa7fc7"
+        );
+        assert_eq!(
+            to_hex(
+                &hash_slices(HashAlgorithm::Sha3_384, &[&msg_200[..90], &msg_200[90..]]).unwrap()
+            ),
+            "f97756776c1874724c94a8008f7f155553b4bf00fbf8fbeac246624ad59c258a3c0977d9f2543d7cbd75b9ac8fdc0d40"
+        );
+
+        // FIPS 202 SHA3-512 official vectors:
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_512, &[b""]).unwrap()),
+            "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_512, &[b"abc"]).unwrap()),
+            "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_512, &[msg_56]).unwrap()),
+            "04a371e84ecfb5b8b77cb48610fca8182dd457ce6f326a0fd3d7ec2f1e91636dee691fbe0c985302ba1b0d8dc78c086346b533b49c030d99a27daf1139d6e75e"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_512, &[msg_112]).unwrap()),
+            "afebb2ef542e6579c50cad06d2e578f9f8dd6881d7dc824d26360feebf18a4fa73e3261122948efcfd492e74e82e2189ed0fb440d187f382270cb455f21dd185"
+        );
+        assert_eq!(
+            to_hex(
+                &hash_slices(
+                    HashAlgorithm::Sha3_512,
+                    &[&msg_200[..50], &msg_200[50..150], &msg_200[150..]]
+                )
+                .unwrap()
+            ),
+            "eae6c85c6904f11075de9f9d5e1064371d000510fa3d2d79d40cf9be34892fb01859d0a0234e138bcb0ad5c84f6c0dca226a414b0c9a2897cb695f5185fe36ec"
+        );
+    }
+
+    #[test]
     fn test_bssl_mldsa44_golden_vectors_and_roundtrip() {
         // Golden vector from BoringSSL / Wycheproof (`ML-DSA-44`):
         // seed = [0x2a; 32], message = b"Hello world".
@@ -1398,5 +1825,227 @@ MDAwCwYJYIZIAWUDBAMjAyEAszRCBKbhiZP2Hu/mtVAvQTdyraaLL9+cqDB6gKhS
         let mut bad_pk = pub_key;
         bad_pk[0] ^= 0x01;
         assert_eq!(mldsa44_verify(&bad_pk, &sig_msg, MSG), Ok(false));
+    }
+
+    #[test]
+    fn test_bssl_p256_vectors_signing_and_private_key_parsing() {
+        // NIST P-256 generator G (d = 1) in big-endian:
+        let gx_be =
+            from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296").unwrap();
+        let gy_be =
+            from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5").unwrap();
+        let mut priv_one = [0u8; 32];
+        priv_one[31] = 1;
+        let (gx_le, gy_le) = p256_public_from_private(&priv_one).unwrap();
+        assert_eq!(le_bytes(&gx_le).as_slice(), gx_be.as_slice());
+        assert_eq!(le_bytes(&gy_le).as_slice(), gy_be.as_slice());
+
+        // Sign & verify roundtrip (randomized signatures both verify cleanly):
+        let mut priv_be = [0u8; 32];
+        priv_be[0] = 0x12;
+        priv_be[31] = 0x34;
+        let hash = [0xCDu8; 32];
+        let ((r1, s1), (x1, y1)) = p256_sign(&priv_be, &hash).unwrap();
+        let ((r2, s2), (x2, y2)) = p256_sign(&priv_be, &hash).unwrap();
+        assert_eq!((x1, y1), (x2, y2));
+        assert_eq!(p256_verify_le(&x1, &y1, &hash, &r1, &s1), Ok(true));
+        assert_eq!(p256_verify_le(&x2, &y2, &hash, &r2, &s2), Ok(true));
+
+        // Negative verification checks: tampered hash, r, s, zero scalars, and off-curve pubkey:
+        let mut bad_hash = hash;
+        bad_hash[0] ^= 0x01;
+        assert_eq!(p256_verify_le(&x1, &y1, &bad_hash, &r1, &s1), Ok(false));
+        let mut bad_r = r1;
+        bad_r[0] ^= 0x01;
+        assert_eq!(p256_verify_le(&x1, &y1, &hash, &bad_r, &s1), Ok(false));
+        assert_eq!(p256_verify_le(&x1, &y1, &hash, &[0u8; 32], &s1), Ok(false));
+        assert_eq!(p256_verify_le(&x1, &y1, &hash, &r1, &[0u8; 32]), Ok(false));
+        let mut off_curve_y = y1;
+        off_curve_y[0] ^= 0x01;
+        assert_eq!(
+            p256_verify_le(&x1, &off_curve_y, &hash, &r1, &s1),
+            Ok(false)
+        );
+
+        // Private key parsing:
+        // 1. Raw 32-byte scalar:
+        assert_eq!(&*parse_p256_private_key(&priv_be).unwrap(), &priv_be);
+
+        // 2. SEC1 ECPrivateKey DER & PEM:
+        let mut sec1_der = vec![0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+        sec1_der.extend_from_slice(&priv_be);
+        sec1_der.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        assert_eq!(&*parse_p256_private_key(&sec1_der).unwrap(), &priv_be);
+        let sec1_pem = format!(
+            "-----BEGIN EC PRIVATE KEY-----\n{}\n-----END EC PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&sec1_der)
+        );
+        assert_eq!(
+            &*parse_p256_private_key(sec1_pem.as_bytes()).unwrap(),
+            &priv_be
+        );
+
+        // SEC1 ECPrivateKey with embedded [1] public key: matching G for d=1 succeeds,
+        // mismatched embedded public key for priv_be is rejected by EC_KEY_check_key.
+        let mut sec1_with_g = vec![0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20];
+        sec1_with_g.extend_from_slice(&priv_one);
+        sec1_with_g.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0xa1, 0x44,
+            0x03, 0x42, 0x00, 0x04,
+        ]);
+        sec1_with_g.extend_from_slice(&gx_be);
+        sec1_with_g.extend_from_slice(&gy_be);
+        assert_eq!(&*parse_p256_private_key(&sec1_with_g).unwrap(), &priv_one);
+        let mut sec1_mismatched_pub = sec1_with_g.clone();
+        sec1_mismatched_pub[7..39].copy_from_slice(&priv_be);
+        assert!(parse_p256_private_key(&sec1_mismatched_pub).is_err());
+
+        // 3. PKCS#8 PrivateKeyInfo DER & PEM wrapping SEC1 ECPrivateKey:
+        let mut pkcs8_der = vec![
+            0x30, 0x4d, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+            0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x33,
+        ];
+        pkcs8_der.extend_from_slice(&sec1_der);
+        assert_eq!(&*parse_p256_private_key(&pkcs8_der).unwrap(), &priv_be);
+        let pkcs8_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&pkcs8_der)
+        );
+        assert_eq!(
+            &*parse_p256_private_key(pkcs8_pem.as_bytes()).unwrap(),
+            &priv_be
+        );
+        // Trailing bytes after PKCS#8 DER must be rejected.
+        let mut pkcs8_trailing = pkcs8_der.clone();
+        pkcs8_trailing.push(0x00);
+        assert!(parse_p256_private_key(&pkcs8_trailing).is_err());
+
+        // 4. Key-type confusion guards:
+        // - Uncompressed SEC1 public key whose X[0] == 0x20 must NOT be accepted as a private key.
+        let mut pub_sec1_x20 = vec![0x04u8, 0x20u8];
+        pub_sec1_x20.extend_from_slice(&[0x11u8; 63]);
+        assert!(parse_p256_private_key(&pub_sec1_x20).is_err());
+        // - P-256 PKCS#8 / SEC1 key must NOT be accepted as an ML-DSA-44 private seed.
+        assert!(parse_mldsa44_private_seed(&sec1_der).is_err());
+        assert!(parse_mldsa44_private_seed(&pkcs8_der).is_err());
+        // - ML-DSA-44 PKCS#8 key must NOT be accepted as a P-256 private key.
+        let mut mldsa_pkcs8 = vec![0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b];
+        mldsa_pkcs8.extend_from_slice(&MLDSA44_OID_DER);
+        mldsa_pkcs8.extend_from_slice(&[0x04, 0x22, 0x04, 0x20]);
+        mldsa_pkcs8.extend_from_slice(&priv_be);
+        assert!(parse_p256_private_key(&mldsa_pkcs8).is_err());
+
+        // 5. Out-of-range scalars (0 and >= n) rejected:
+        assert!(parse_p256_private_key(&[0u8; 32]).is_err());
+        assert!(parse_p256_private_key(&[0xFFu8; 32]).is_err());
+        let order_n =
+            from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").unwrap();
+        assert!(parse_p256_private_key(&order_n).is_err());
+    }
+
+    #[test]
+    fn test_wycheproof_p256_and_mldsa44_kat_signatures() {
+        // External KAT 1: BoringSSL Wycheproof `ecdsa_secp256r1_sha256_p1363_test.json` tcId 154
+        // ("edge case modular inverse"), message = b"123400".
+        let wx_be: [u8; 32] =
+            from_hex("61722eaba731c697c7a9ba4d0afdbb5713d8aa12b0eab601bb33dbaf792c5adc")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let wy_be: [u8; 32] =
+            from_hex("272cd993b2b663aba5b3a26c101182ff178684945e83879e71598b95fe647dfc")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let r_be: [u8; 32] =
+            from_hex("555555550000000055555555555555553ef7a8e48d07df81a693439654210c70")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let s_be: [u8; 32] =
+            from_hex("02f676969f451a8ccafa4c4f09791810e6d632dbd60b1d5540f3284fbe1889b0")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let ec_digest = sha256(b"123400");
+        assert_eq!(
+            to_hex(&ec_digest),
+            "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023"
+        );
+        let (x_le, y_le, r_le, s_le) = (
+            le_bytes(&wx_be),
+            le_bytes(&wy_be),
+            le_bytes(&r_be),
+            le_bytes(&s_be),
+        );
+        assert_eq!(
+            p256_verify_le(&x_le, &y_le, &ec_digest, &r_le, &s_le),
+            Ok(true)
+        );
+        let mut bad_s_le = s_le;
+        bad_s_le[0] ^= 0x01;
+        assert_eq!(
+            p256_verify_le(&x_le, &y_le, &ec_digest, &r_le, &bad_s_le),
+            Ok(false)
+        );
+
+        // External KAT 2: BoringSSL Wycheproof `mldsa_44_verify_test.json` tcId 1 ("baseline"),
+        // seed = [0x2a; 32], message = b"Hello world", empty context.
+        let mut pk = [0u8; MLDSA44_PUBLIC_KEY_LEN];
+        mldsa44_pub_from_seed(&[0x2a; MLDSA44_PRIVATE_SEED_BYTES], &mut pk).unwrap();
+        assert_eq!(
+            to_hex(&sha256(&pk)),
+            "d87f8ca136ac1aa55e2d6c4521680efb3a378cbb9bc0bfb446e9c60893931ea3"
+        );
+        let sig_hex = concat!(
+            "1aa69cb5ed35204534f25f40a17eb0d767f8981f5e7cec46d3bf3252bfc78e09d02ef0c82da6dde973611c849472890106158cb15ffa6ca891615e88",
+            "8efa0d2d8a121b75ca440228ad32991be34249620f158ffd6f74d7b03bf919218ce259b500808ec157ead67b56b79e9e6607eafb9227b8a30adbec08",
+            "7d35bc1aec2f1a0c4dd126dfcfb9fbf0bd74fb1e092495fa994ab5a7cd1333281aafe834694a6dc11e889c762b5645638e172dfab3060031ebcdc1fd",
+            "455d5de6050bf71b074a4dd34af5ebf15487651f0f13e5d3cee231b9b347810bfc418196df9d7231780c09171b9aae732bea27a1649d8c03220f417e",
+            "30a016b08ccb1d55c9337b4812e20e04523f5d29a760a01b3a80d76285521206481ee1e44df09a76913ba54ae50c8eb973a3ced73950fbf39c4c0c12",
+            "62a216821a442072c10cc82839ac57b898411be9e810f893272a2546ff7d1d920f146210efc2b4528bc98a099a398302d301fc1dea31b3d8ff78246a",
+            "66f690ef536b68e02bd7ea23a5378930dde7f1beb51749896a7944e5a40e6fbbb1f76c3fda09e32e0a58062c24cac7ddb8c1d2cbb352a81e336425c5",
+            "f551246db45ecd0ab29dac88cdebf51c60bebc2e27c974f56da12c1fec4f5745850429b607f5ed7cd821f2c91fc2dda8c2c8e8ec278d1b2a5bf50ec7",
+            "0c5623fc681b4d1dccff96b324cb53ff97470f9de177c2006a89af8f18603a6d4ea2625794695fe79cd30318a1e76307a4c2a353db1e076ad9b609a2",
+            "489b94cb6dd821c3af31046bb7a5d43d190e09fce4969fe4e93c8393975e64cb2d9c2294fc427ef5191c40937929b3b0e1b037e6b84cc0299d5af2b5",
+            "410118bfd88ef6491af6f21233390ca7a19f1576e6c5a10a673796905562075047896e3a2379f64dfbbc12b9bfe64939c2d05efbc5f6e4b5ca69ce1e",
+            "d4b7d25e8c835b0612b33e13ed7a8a7233b4b3d58eead0bc4c841acb65a5ec0ed45e2584c23c2a162392b5789c62358e4038864e20c10e10c67d940c",
+            "e78993178dbeb3de1fea1e50e7c29f4d7d938c3bfe50229ea040102f30d5b3a64cb8e13420065d54a1ac50a77383bdff3cae2340ebf15a1557fde897",
+            "007c1b67d04f19431ca00cb0f08db87e90e166e0f4ce6fd69c6ecef1b3f70d9eb601b57a7bf931057c2afe2d3567b6bbec7891c664713385122fdd78",
+            "9c1d5a8a9cfd491f407c16d0b0c5dfc53a6862208e264b981bf2ddbdd1d7db9729b5265c4c3868a947c982880bc55b786153b89ef3324067b35a928c",
+            "51236bcbe9f860ad9eee5644478f894a9fe78d26a5a17d482612f1cb9983b864e6fba84591c0f73b7b27918819d2121d4af640f533e2939d3da0f0aa",
+            "6b9df80837a80165ae8b7579715192eb0f6cca78a43d8ad8d7abb56d816e3af2de59b88bfdcf6767abfb043d3ae24223d05001953faa292671c57ade",
+            "1fe28988075ab8d14ac98363412bd694c40ae85b1f104afcd0f25aa590f57ba4f5dfdf613bf8594e3f54baadfdf50c0881af2475590758a23b7eee72",
+            "5513e4d1ea9f4630159c424a289f18a9879e5e173390f8e630f6ee2a6043d82a1983dc97c7acfea3b0c03e27e865d810d012daeec28dc454f59334ed",
+            "f24627d435701d329ff5e68d19bbdca5ef7d5e00204fa947d08f81cb6484cabe60989d2f61fbe70940f7e4f449b3fcb103a89143d74b15d72e7913dc",
+            "e9193a0b9c5a7b2a97bde6d7f396ae80b4b566f9f2e7345bc42ce3b002818e19f0f16416b850832cd02279ee8d58a381deaac09b1b4d4613f4d06680",
+            "5d2faea6716e015fe361c0526c6e4617a389ffdf930213c1dc0c4c905c3106a7517dce7abea7a9341132f8ad98de3e42f6b75809fff38f6eeafb9739",
+            "8e79d50a5622338763c4e45a88ddda7fb87ab7f5cec61109fdc1c5d4a16310275241fc34178028a49fd79581a05c3b6984eecd6cb9bd60a44da72600",
+            "f8f2604a4ff4578126194fb2269c8e6e71447445e8e80bf8c6063dbbf29c7ded58abbc0d2eed347bf495b6a9cbe68585a594aa0e65834bfbcccc3f6b",
+            "f42fe4ef42d86232c3fb1412dd0b5f8a0489958f5c3b883bf7851337a35b13dd2b6517626ff2d1064cd189beb402497dd6b8893d414dde7d1d51018c",
+            "7a83766a2d8a29b80e8f428237732f7ee5ba878163f0aa8af5b60533b4d4621a38fdc54383acb3325b5e876e21483eddcc64c419596e656d1557be31",
+            "b530ea66054f79d4f4a755f9ee33c84fed5d552ec5e2eccd061cf4c4b5c3c16a70a7baecccfc208d2430e78621c9ae5b0d080973b4e1df0a1f5c0415",
+            "db6d3c85f9ea9041e9a9abdde71d6776a522aa957f708b14a33eda10ebbab93bb8ec2b7a04679f38eb44fc558ee698d3c6937e0e647dce898d7599fe",
+            "f6de32ae4d52adc722443610b2126559756aa36f3c79696b99be3d908f780fcbaef33b215693634d63ce2a0777dfbbc899d2be72efdbafbc10aefb26",
+            "a1a63cdcfda00235b34db723c91624ee5f939024dfedba0863ad08f648767d41fc7fd6b317c51f4b1b87e21e07d488c9423581f9bbdae43e4d32b37e",
+            "8283960524f9a601ab69f5cd7fb01c9a8a5c64fe863519a1e9f3426398f691a96e1748491b4e209fca2ab29481a674621c797614ba16fbfdfd1a4184",
+            "e7f84667e720e6bcd9debef32c2b9e891a6e3c0423158f539838d8413e9fc707d5c65b23368b6edc95d9c3f8e20bbb844499311614945606c1487ef4",
+            "015d1e260fa8239abaa071be572163132bdb06ef21e31be0f9d4b6747134e4842bedcd3bf53b0d6f054693bc428e9a715d5a32a79e6a3cb8b81faf2c",
+            "04087d8816752637a2fe11eacb38341e024848562a29d4585e4ee56552ce9b1fad43b965a37bff8558921790ef0f4ac55bcac4327d1783f5e1e79bf0",
+            "1e96934bb4a8f5dd06c83bb70b2377189d622a106100f0cbdd38e34c0565900c616561161b3261859133f83893feb22b0bafc82cf4f0dbafde0648e2",
+            "f86260e6e747034e5cb3ece98087fbf74179c6306f0c460b5d609b9b3a66761472ee0b9dabb5dfa872d5c6bc9b33461a27b5427bd8833f874f479ecc",
+            "5f0a20304b9a75aacc82420a87af6469daaef53391ae8a25468e717dc47f464fce45a31147c0c4e12ac2f834567e4005b0827d13b3ec80cd8b7a9074",
+            "36e6624c6c8ac6a80add35cfa1a28872fb65cb3fa46894d116a052f19b5fe20c7ead10bd24d27ad2b5683f299d1193ec6d9ff3379f3b3e39cb999183",
+            "1f194af2041085508da4dcb7b8785cbdc4e04cf4d826d1ef4a11036e4c5803c3aaa7669b4dd3bc12ff888984e9bbdace0e772ab59332b47300334757",
+            "677578808e90929697a9cecfd6ed1b303d4250738a97a0aabac6d91e283a4b696f7181828493aec8cdcfe1eaecfc0227484957595badbcbfc8fa0000",
+            "00000000000000000000000000000000121f323e",
+        );
+        let sig: [u8; MLDSA44_SIGNATURE_LEN] = from_hex(sig_hex).unwrap().try_into().unwrap();
+        assert_eq!(mldsa44_verify(&pk, &sig, b"Hello world"), Ok(true));
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x01;
+        assert_eq!(mldsa44_verify(&pk, &bad_sig, b"Hello world"), Ok(false));
     }
 }

@@ -315,18 +315,16 @@ mod tests {
     use crate::crypto::P256_SIGNATURE_LEN;
     use zerocopy::IntoBytes;
 
-    /// Filler P-256 public key: `x = [1u8; 32]`, `y = [2u8; 32]`.
-    const EC_PUBLIC_KEY: [u8; 64] = {
-        let mut key = [1u8; 64];
-        let mut i = 32;
-        while i < 64 {
-            key[i] = 2;
-            i += 1;
-        }
-        key
-    };
+    /// Valid on-curve P-256 public key: NIST P-256 generator point G (big-endian).
+    const EC_PUBLIC_KEY: [u8; 64] = [
+        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40,
+        0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98,
+        0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c,
+        0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
+        0x37, 0xbf, 0x51, 0xf5,
+    ];
 
-    /// A complete set of hybrid signing inputs, using filler key material.
+    /// A complete set of hybrid signing inputs, using generator G and filler PQ/sig material.
     const MATERIAL: HybridMaterial<&[u8]> = HybridMaterial {
         ec_public_key: &EC_PUBLIC_KEY,
         mldsa_public_key: &[3u8; MLDSA44_PUBLIC_KEY_LEN],
@@ -334,21 +332,15 @@ mod tests {
         mldsa_signature: &[2u8; MLDSA44_SIGNATURE_LEN],
     };
 
-    /// `SHA2-256([1u8; 32] || [2u8; 32] || [3u8; 1312])`, for [`MATERIAL`].
-    ///
-    /// Pinned rather than computed: this is the value provisioned into RoT OTP
-    /// to name the rotation authority, so a test must not derive it with the
-    /// same function it is checking. The filler coordinates are byte-symmetric,
-    /// so the value is the same whether hashed big- or little-endian; see
-    /// `test_sigc_carries_little_endian_scalars` for the byte order itself.
+    /// `SHA2-256(le(Gx) || le(Gy) || [3u8; 1312])`, for [`MATERIAL`].
     /// Verified against an independent SHA2-256:
     ///
     /// ```text
-    /// python3 -c "import hashlib; print(hashlib.sha256(
-    ///     bytes([1]*32 + [2]*32 + [3]*1312)).hexdigest())"
+    /// python3 -c "import hashlib; gx=bytes.fromhex('6b17...'); gy=bytes.fromhex('4fe3...');
+    ///     print(hashlib.sha256(gx[::-1] + gy[::-1] + bytes([3]*1312)).hexdigest())"
     /// ```
     const EXPECTED_OTP_FP: &str =
-        "450b9724056546773e54021936e3d34962b8d6628c0fd3801e1e6fde79342682";
+        "fbda4dff382e6ebd49b1358e4a3ed84167903a5f4979512754b9f500ff0c7973";
 
     /// Whether `needle` occurs contiguously inside `haystack`.
     fn contains_slice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -357,8 +349,9 @@ mod tests {
 
     #[test]
     fn test_sigc_carries_little_endian_scalars() {
-        let x: [u8; 32] = core::array::from_fn(|i| 0x10 + i as u8);
-        let y: [u8; 32] = core::array::from_fn(|i| 0x50 + i as u8);
+        // Valid on-curve P-256 generator point G (big-endian).
+        let x: [u8; 32] = EC_PUBLIC_KEY[..32].try_into().unwrap();
+        let y: [u8; 32] = EC_PUBLIC_KEY[32..].try_into().unwrap();
         let r: [u8; 32] = core::array::from_fn(|i| 0x90 + i as u8);
         let s: [u8; 32] = core::array::from_fn(|i| 0xc0 + i as u8);
         let mut ec_key = x.to_vec();
