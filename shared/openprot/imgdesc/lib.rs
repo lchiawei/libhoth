@@ -43,10 +43,12 @@ pub use validator::extract_ascii_name;
 pub use validator::for_each_child_exact;
 pub use validator::parse_and_validate_imgd;
 pub use validator::parse_and_validate_imgd_with_options;
+pub use validator::parse_and_validate_krr_root;
 pub use validator::parse_and_validate_sigc;
 pub use validator::parse_single_root;
 pub use validator::validate_imgd_structure;
 pub use validator::validate_imgd_structure_with_options;
+pub use validator::validate_krot_structure;
 pub use validator::validate_meas_item;
 pub use validator::validate_pkey_item;
 pub use validator::validate_sigc_structure;
@@ -731,10 +733,13 @@ mod tests {
     use crate::test_mock_mldsa44::mock_mldsa44_pub_from_seed;
     use crate::test_mock_mldsa44::mock_mldsa44_sign;
     use crate::test_mock_mldsa44::mock_mldsa44_verify;
+    use crypto_tlv::HybridP256MlDsa44Fingerprint;
     use crypto_tlv::HybridP256MlDsa44PublicMaterial;
     use crypto_tlv::HybridP256MlDsa44Signature;
+    use crypto_tlv::MlDsa44Fingerprint;
     use crypto_tlv::MlDsa44PublicMaterial;
     use crypto_tlv::MlDsa44Signature;
+    use crypto_tlv::P256Fingerprint;
     use crypto_tlv::P256PublicMaterial;
     use crypto_tlv::P256Signature;
     use crypto_tlv::PublicKey;
@@ -750,6 +755,9 @@ mod tests {
     use imgdesc_tlv::Region;
     use imgdesc_tlv::RegionFlags;
     use imgdesc_tlv::Timestamp;
+    use key_rotation_tlv::Descriptor as KeyRotationRecord;
+    use key_rotation_tlv::ImgDescriptorDigest;
+    use key_rotation_tlv::KeyFingerprint;
     use openprot_sha256_sw::Sha256;
     use openprot_tlv::TlvAny;
     use openprot_tlv::TlvBuilder;
@@ -2161,6 +2169,39 @@ mod tests {
     }
 
     #[test]
+    fn test_krot_kfip_tag_overloading_and_self_consistent_streaming() {
+        // 1. Overloaded tags P256, ML44, M4P2 under KFIP inside KROT carrying raw key words (no digest sub-TLV):
+        for tag in [
+            P256Fingerprint::TAG,
+            MlDsa44Fingerprint::TAG,
+            HybridP256MlDsa44Fingerprint::TAG,
+        ] {
+            let mut buf = [0u32; 40];
+            // KROT fixed struct is 5 words (version + vendor[8] + family[8]).
+            let kfip_words = 1 + 2 + 16; // key_domain + alg hdr + 16 raw zero words (invalid child stream!)
+            buf[0] = KeyRotationRecord::TAG;
+            buf[1] = 5 + 2 + kfip_words;
+            buf[2] = 2; // version
+            buf[3..5].as_mut_bytes().copy_from_slice(b"GOOGLE\0\0");
+            buf[5..7].as_mut_bytes().copy_from_slice(b"FAM1\0\0\0\0");
+            buf[7] = KeyFingerprint::TAG;
+            buf[8] = kfip_words;
+            buf[9] = KeyDomain::PAYLOAD_PROD.0;
+            buf[10] = tag;
+            buf[11] = 16; // raw 16 zero words -> zero-length inner child header fails!
+            let total_words = 2 + (buf[1] as usize);
+            let krot = TlvData::overlay(&buf[..total_words])
+                .iter::<KeyRotationRecord>()
+                .next()
+                .unwrap();
+            assert_eq!(
+                validate_krot_structure(&krot),
+                Err(ValidationError::MalformedTlvStream)
+            );
+        }
+    }
+
+    #[test]
     fn test_sub_img_descriptor_rejected_by_default_and_persistent_descriptor_rejected() {
         // SubImgDescriptor must be rejected by default() and earlgrey(), and accepted
         // only when allow_sub_image_descriptor = true.
@@ -2256,6 +2297,1040 @@ mod tests {
             )
             .err(),
             Some(ValidationError::DescriptorRegionMissingOrInvalid)
+        );
+    }
+
+    #[test]
+    fn test_forward_compat_regn_oneof_p384_and_embedded_pkey() {
+        use crypto_tlv::HybridP384MlDsa44Fingerprint;
+        use crypto_tlv::HybridP384MlDsa44PublicMaterial;
+        use crypto_tlv::HybridP384MlDsa44Signature;
+        use crypto_tlv::HybridP384SlhDsaFingerprint;
+        use crypto_tlv::HybridP384SlhDsaPublicMaterial;
+        use crypto_tlv::HybridP384SlhDsaSignature;
+        use crypto_tlv::P384Fingerprint;
+        use crypto_tlv::P384PublicMaterial;
+        use crypto_tlv::P384Signature;
+        use crypto_tlv::Sha2_384Digest;
+        use crypto_tlv::Sha2_512Digest;
+
+        let opts = ValidationOptions::for_flash(0x1_0000, 0x4_0000);
+        let eg_opts = ValidationOptions::earlgrey_for_flash(0x1_0000, 0x4_0000);
+        assert_eq!(opts.expected_descriptor_offset, Some(0x1_0000));
+        assert_eq!(opts.flash_size, Some(0x4_0000));
+        assert_eq!(eg_opts.max_imgd_bytes, Some(MAX_FIRMWARE_IMGD_SIZE_BYTES));
+        assert_eq!(eg_opts.expected_descriptor_offset, Some(0x1_0000));
+
+        // 1. REGN with trailing extension bytes (zero-padded) accepted; non-zero padding rejected;
+        //    padding flag on unextended REGN rejected.
+        let build_imgd_with_regn_ext =
+            |ext_flags_word: u32, ext_payload: u32, add_ext: bool| -> ([u32; 256], usize) {
+                let mut buf = [0u32; 256];
+                let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut buf).unwrap();
+                imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+                imgd.descriptor_offset = 0x1_0000;
+                b.add_in::<PayloadVersion, _>(|vers, vb| {
+                    vers.security_version = 1;
+                    vers.image_vendor = ImageVendor {
+                        name: *b"GOOGLE\0\0",
+                    };
+                    vers.image_family = ImageFamily {
+                        name: *b"FAM1\0\0\0\0",
+                    };
+                    vers.image_domain = ImageDomain::PROD;
+                    let _ = vb.add_with_ext::<ImageVersion>(b"1.0.0")?;
+                    Ok(())
+                })
+                .unwrap();
+                let mut reg_buf = [0u32; 16];
+                reg_buf[0] = Region::TAG;
+                reg_buf[1] = if add_ext {
+                    8 | ext_flags_word
+                } else {
+                    7 | ext_flags_word
+                };
+                reg_buf[2..4]
+                    .as_mut_bytes()
+                    .copy_from_slice(b"DESC\0\0\0\0");
+                reg_buf[4] = 0x1_0000;
+                reg_buf[5] = 0x1_0000;
+                let reg_words = if add_ext {
+                    reg_buf[9] = ext_payload;
+                    10
+                } else {
+                    9
+                };
+                let prefix_len = b.finish().into_bytes(&buf).unwrap().len() / 4;
+                buf[prefix_len..prefix_len + reg_words].copy_from_slice(&reg_buf[..reg_words]);
+                buf[1] += reg_words as u32;
+                (buf, (prefix_len + reg_words) * 4)
+            };
+
+        let (ext_ok, ext_ok_len) = build_imgd_with_regn_ext(0x0100_0000, 0x0011_2233, true);
+        assert!(
+            parse_and_validate_imgd_with_options(&ext_ok.as_bytes()[..ext_ok_len], &opts, None)
+                .is_ok()
+        );
+        let (ext_bad_pad, ext_bad_pad_len) =
+            build_imgd_with_regn_ext(0x0100_0000, 0xFF11_2233, true);
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                &ext_bad_pad.as_bytes()[..ext_bad_pad_len],
+                &opts,
+                None
+            )
+            .err(),
+            Some(ValidationError::NonZeroPaddingBytes)
+        );
+        let (no_ext_pad_flag, no_ext_pad_flag_len) =
+            build_imgd_with_regn_ext(0x0100_0000, 0, false);
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                &no_ext_pad_flag.as_bytes()[..no_ext_pad_flag_len],
+                &opts,
+                None
+            )
+            .err(),
+            Some(ValidationError::NonZeroReservedOrFlags)
+        );
+
+        // 2. Embedded IMGD PublicKey with unknown key material accepted when key_domain != UNSPECIFIED,
+        //    rejected when key_domain == UNSPECIFIED.
+        for (domain, expect_ok) in [
+            (KeyDomain::PAYLOAD_PROD, true),
+            (KeyDomain::UNSPECIFIED, false),
+        ] {
+            let mut buf = [0u32; 256];
+            let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut buf).unwrap();
+            imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+            imgd.descriptor_offset = 0x1_0000;
+            b.add_in::<PayloadVersion, _>(|vers, _| {
+                vers.security_version = 1;
+                vers.image_vendor = ImageVendor {
+                    name: *b"GOOGLE\0\0",
+                };
+                vers.image_family = ImageFamily {
+                    name: *b"FAM1\0\0\0\0",
+                };
+                vers.image_domain = ImageDomain::PROD;
+                Ok(())
+            })
+            .unwrap();
+            *b.add::<Region>().unwrap() = Region {
+                name: *b"DESC\0\0\0\0",
+                offset: 0x1_0000,
+                size: 0x1_0000,
+                measurement_group: 0,
+                version: 1,
+                flags: RegionFlags::new(),
+            };
+            let prefix_w = b.finish().into_bytes(&buf).unwrap().len() / 4;
+            buf[prefix_w] = PublicKey::TAG;
+            buf[prefix_w + 1] = 4; // key_domain (1w) + UNKN (3w)
+            buf[prefix_w + 2] = domain.0;
+            buf[prefix_w + 3] = u32::from_le_bytes(*b"FUTK");
+            buf[prefix_w + 4] = 1;
+            buf[prefix_w + 5] = 0x1234_5678;
+            buf[1] += 6;
+            let total_bytes = (prefix_w + 6) * 4;
+            let res =
+                parse_and_validate_imgd_with_options(&buf.as_bytes()[..total_bytes], &opts, None);
+            if expect_ok {
+                assert_eq!(res.err(), None);
+            } else {
+                assert_eq!(res.err(), Some(ValidationError::InvalidEmbeddedPublicKey));
+            }
+        }
+
+        // 3. MEAS forward compatibility: 1 unknown only -> MissingMeasurementDigest,
+        //    1 known + 1 unknown -> Ok, 2 known -> MalformedTlvStream, >64 unknown -> MalformedTlvStream.
+        let mut meas_unk_only = [0u32; 6];
+        meas_unk_only[0] = Measurement::TAG;
+        meas_unk_only[1] = 4;
+        meas_unk_only[2] = 7;
+        meas_unk_only[3] = u32::from_le_bytes(*b"FUTD");
+        meas_unk_only[4] = 1;
+        let mi = TlvData::overlay(&meas_unk_only)
+            .iter::<Measurement>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_meas_item(&mi),
+            Err(ValidationError::MissingMeasurementDigest { group: 7 })
+        );
+
+        let mut meas_known_plus_unk = [0u32; 16];
+        meas_known_plus_unk[0] = Measurement::TAG;
+        meas_known_plus_unk[1] = 14;
+        meas_known_plus_unk[2] = 7;
+        meas_known_plus_unk[3] = Sha2_256Digest::TAG;
+        meas_known_plus_unk[4] = 8;
+        meas_known_plus_unk[13] = u32::from_le_bytes(*b"FUTD");
+        meas_known_plus_unk[14] = 1;
+        let mi = TlvData::overlay(&meas_known_plus_unk)
+            .iter::<Measurement>()
+            .next()
+            .unwrap();
+        assert!(validate_meas_item(&mi).is_ok());
+
+        let mut meas_many_unk = [0u32; 300];
+        meas_many_unk[0] = Measurement::TAG;
+        meas_many_unk[2] = 7;
+        let mut cur = 3usize;
+        for _ in 0..(MAX_UNKNOWN_CHILDREN + 1) {
+            meas_many_unk[cur] = u32::from_le_bytes(*b"FUTD");
+            meas_many_unk[cur + 1] = 1;
+            cur += 3;
+        }
+        meas_many_unk[1] = (cur - 2) as u32;
+        let mi = TlvData::overlay(&meas_many_unk[..cur])
+            .iter::<Measurement>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_meas_item(&mi),
+            Err(ValidationError::MalformedTlvStream)
+        );
+
+        // 4. PKEY / SIGN forward compatibility: 1 unknown accepted, 2 known rejected, >64 unknown rejected.
+        let mut pkey_unk = [0u32; 6];
+        pkey_unk[0] = PublicKey::TAG;
+        pkey_unk[1] = 4;
+        pkey_unk[2] = KeyDomain::PAYLOAD_PROD.0;
+        pkey_unk[3] = u32::from_le_bytes(*b"FUTK");
+        pkey_unk[4] = 1;
+        let pk = TlvData::overlay(&pkey_unk)
+            .iter::<PublicKey>()
+            .next()
+            .unwrap();
+        assert!(validate_pkey_item(&pk).is_ok());
+
+        let mut pkey_two_known = [0u32; 39];
+        pkey_two_known[0] = PublicKey::TAG;
+        pkey_two_known[1] = 37;
+        pkey_two_known[2] = KeyDomain::PAYLOAD_PROD.0;
+        pkey_two_known[3] = P256PublicMaterial::TAG;
+        pkey_two_known[4] = 16;
+        pkey_two_known[21] = P256PublicMaterial::TAG;
+        pkey_two_known[22] = 16;
+        let pk = TlvData::overlay(&pkey_two_known)
+            .iter::<PublicKey>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_pkey_item(&pk),
+            Err(ValidationError::MalformedTlvStream)
+        );
+
+        let mut pkey_many_unk = [0u32; 300];
+        pkey_many_unk[0] = PublicKey::TAG;
+        pkey_many_unk[2] = KeyDomain::PAYLOAD_PROD.0;
+        let mut cur = 3usize;
+        for _ in 0..(MAX_UNKNOWN_CHILDREN + 1) {
+            pkey_many_unk[cur] = u32::from_le_bytes(*b"FUTK");
+            pkey_many_unk[cur + 1] = 1;
+            cur += 3;
+        }
+        pkey_many_unk[1] = (cur - 2) as u32;
+        let pk = TlvData::overlay(&pkey_many_unk[..cur])
+            .iter::<PublicKey>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_pkey_item(&pk),
+            Err(ValidationError::MalformedTlvStream)
+        );
+
+        let mut sign_unk = [0u32; 5];
+        sign_unk[0] = Signature::TAG;
+        sign_unk[1] = 3;
+        sign_unk[2] = u32::from_le_bytes(*b"FUTS");
+        sign_unk[3] = 1;
+        let sg = TlvData::overlay(&sign_unk)
+            .iter::<Signature>()
+            .next()
+            .unwrap();
+        assert!(validate_sign_item(&sg).is_ok());
+
+        let mut sign_two_known = [0u32; 38];
+        sign_two_known[0] = Signature::TAG;
+        sign_two_known[1] = 36;
+        sign_two_known[2] = P256Signature::TAG;
+        sign_two_known[3] = 16;
+        sign_two_known[20] = P256Signature::TAG;
+        sign_two_known[21] = 16;
+        let sg = TlvData::overlay(&sign_two_known)
+            .iter::<Signature>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_sign_item(&sg),
+            Err(ValidationError::MalformedTlvStream)
+        );
+
+        let mut sign_many_unk = [0u32; 300];
+        sign_many_unk[0] = Signature::TAG;
+        let mut cur = 2usize;
+        for _ in 0..(MAX_UNKNOWN_CHILDREN + 1) {
+            sign_many_unk[cur] = u32::from_le_bytes(*b"FUTS");
+            sign_many_unk[cur + 1] = 1;
+            cur += 3;
+        }
+        sign_many_unk[1] = (cur - 2) as u32;
+        let sg = TlvData::overlay(&sign_many_unk[..cur])
+            .iter::<Signature>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_sign_item(&sg),
+            Err(ValidationError::MalformedTlvStream)
+        );
+
+        // 5. P-384 / H+S3 / M4P3 wrong-size rejection in PKEY, SIGN, and KROT KFIP.
+        for (tag, bad_words) in [
+            (P384PublicMaterial::TAG, 23u16),
+            (HybridP384SlhDsaPublicMaterial::TAG, 31u16),
+            (HybridP384MlDsa44PublicMaterial::TAG, 359u16),
+        ] {
+            let mut buf = [0u32; 400];
+            buf[0] = PublicKey::TAG;
+            buf[1] = 1 + 2 + u32::from(bad_words);
+            buf[2] = KeyDomain::PAYLOAD_PROD.0;
+            buf[3] = tag;
+            buf[4] = u32::from(bad_words);
+            let total = 2 + buf[1] as usize;
+            let pk = TlvData::overlay(&buf[..total])
+                .iter::<PublicKey>()
+                .next()
+                .unwrap();
+            assert_eq!(
+                validate_pkey_item(&pk),
+                Err(ValidationError::MalformedTlvStream)
+            );
+        }
+        for (tag, bad_words) in [
+            (P384Signature::TAG, 23u16),
+            (HybridP384SlhDsaSignature::TAG, 100u16),
+            (HybridP384MlDsa44Signature::TAG, 100u16),
+        ] {
+            let mut buf = [0u32; 120];
+            buf[0] = Signature::TAG;
+            buf[1] = 2 + u32::from(bad_words);
+            buf[2] = tag;
+            buf[3] = u32::from(bad_words);
+            let total = 2 + buf[1] as usize;
+            let sg = TlvData::overlay(&buf[..total])
+                .iter::<Signature>()
+                .next()
+                .unwrap();
+            assert_eq!(
+                validate_sign_item(&sg),
+                Err(ValidationError::MalformedTlvStream)
+            );
+        }
+        for tag in [
+            P384Fingerprint::TAG,
+            HybridP384SlhDsaFingerprint::TAG,
+            HybridP384MlDsa44Fingerprint::TAG,
+        ] {
+            let mut buf = [0u32; 20];
+            buf[0] = KeyRotationRecord::TAG;
+            buf[1] = 5 + 2 + 1 + 2 + 2; // raw non-digest payload inside alg container
+            buf[2] = 2;
+            buf[3..5].as_mut_bytes().copy_from_slice(b"GOOGLE\0\0");
+            buf[5..7].as_mut_bytes().copy_from_slice(b"FAM1\0\0\0\0");
+            buf[7] = KeyFingerprint::TAG;
+            buf[8] = 5;
+            buf[9] = KeyDomain::PAYLOAD_PROD.0;
+            buf[10] = tag;
+            buf[11] = 2;
+            let krot = TlvData::overlay(&buf[..14])
+                .iter::<KeyRotationRecord>()
+                .next()
+                .unwrap();
+            assert_eq!(
+                validate_krot_structure(&krot),
+                Err(ValidationError::MalformedTlvStream)
+            );
+        }
+
+        // 6. KROT KFIP and IDDG forward compatibility and IDDG Sha2_512 treated as unknown child.
+        let mut krot_unk_kfip = [0u32; 20];
+        krot_unk_kfip[0] = KeyRotationRecord::TAG;
+        krot_unk_kfip[1] = 5 + 2 + 4;
+        krot_unk_kfip[2] = 2;
+        krot_unk_kfip[3..5]
+            .as_mut_bytes()
+            .copy_from_slice(b"GOOGLE\0\0");
+        krot_unk_kfip[5..7]
+            .as_mut_bytes()
+            .copy_from_slice(b"FAM1\0\0\0\0");
+        krot_unk_kfip[7] = KeyFingerprint::TAG;
+        krot_unk_kfip[8] = 4;
+        krot_unk_kfip[9] = KeyDomain::PAYLOAD_PROD.0;
+        krot_unk_kfip[10] = u32::from_le_bytes(*b"FUTK");
+        krot_unk_kfip[11] = 1;
+        let krot = TlvData::overlay(&krot_unk_kfip[..13])
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+        assert!(validate_krot_structure(&krot).is_ok());
+
+        // IDDG with Sha2_256 + Sha2_512 (Sha2_512 is unknown extension child, not a known IDDG arm):
+        let mut krot_iddg_512 = [0u32; 40];
+        krot_iddg_512[0] = KeyRotationRecord::TAG;
+        krot_iddg_512[2] = 2;
+        krot_iddg_512[3..5]
+            .as_mut_bytes()
+            .copy_from_slice(b"GOOGLE\0\0");
+        krot_iddg_512[5..7]
+            .as_mut_bytes()
+            .copy_from_slice(b"FAM1\0\0\0\0");
+        krot_iddg_512[7] = ImgDescriptorDigest::TAG;
+        krot_iddg_512[8] = 10 + 18; // SH22 (10w) + SH25 (18w)
+        krot_iddg_512[9] = Sha2_256Digest::TAG;
+        krot_iddg_512[10] = 8;
+        krot_iddg_512[19] = Sha2_512Digest::TAG;
+        krot_iddg_512[20] = 16;
+        krot_iddg_512[1] = 5 + 2 + 28;
+        let krot = TlvData::overlay(&krot_iddg_512[..37])
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+        assert!(validate_krot_structure(&krot).is_ok());
+
+        // IDDG with Sha2_256 + Sha2_384 (2 known arms) must be rejected:
+        let mut krot_iddg_two = [0u32; 40];
+        krot_iddg_two[0] = KeyRotationRecord::TAG;
+        krot_iddg_two[2] = 2;
+        krot_iddg_two[3..5]
+            .as_mut_bytes()
+            .copy_from_slice(b"GOOGLE\0\0");
+        krot_iddg_two[5..7]
+            .as_mut_bytes()
+            .copy_from_slice(b"FAM1\0\0\0\0");
+        krot_iddg_two[7] = ImgDescriptorDigest::TAG;
+        krot_iddg_two[8] = 10 + 14; // SH22 (10w) + SH23 (14w)
+        krot_iddg_two[9] = Sha2_256Digest::TAG;
+        krot_iddg_two[10] = 8;
+        krot_iddg_two[19] = Sha2_384Digest::TAG;
+        krot_iddg_two[20] = 12;
+        krot_iddg_two[1] = 5 + 2 + 24;
+        let krot = TlvData::overlay(&krot_iddg_two[..33])
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_krot_structure(&krot),
+            Err(ValidationError::MalformedTlvStream)
+        );
+
+        // 7. Invalid alignments return InvalidValidationOptions; imgc_total_len == Some(0) returns MalformedTlvStream.
+        let (ok_imgd, ok_len) = build_imgd_with_regn_ext(0, 0, false);
+        let mut bad_align = opts;
+        bad_align.region_alignment = 3;
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&ok_imgd.as_bytes()[..ok_len], &bad_align, None)
+                .err(),
+            Some(ValidationError::InvalidValidationOptions)
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(&ok_imgd.as_bytes()[..ok_len], &opts, Some(0))
+                .err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // 8. IMGD > 64 unknown children rejected; exactly 64 accepted.
+        for (unk_n, expect_ok) in [
+            (MAX_UNKNOWN_CHILDREN, true),
+            (MAX_UNKNOWN_CHILDREN + 1, false),
+        ] {
+            let mut buf = [0u32; 512];
+            let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut buf).unwrap();
+            imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+            imgd.descriptor_offset = 0x1_0000;
+            b.add_in::<PayloadVersion, _>(|vers, _| {
+                vers.security_version = 1;
+                vers.image_vendor = ImageVendor {
+                    name: *b"GOOGLE\0\0",
+                };
+                vers.image_family = ImageFamily {
+                    name: *b"FAM1\0\0\0\0",
+                };
+                vers.image_domain = ImageDomain::PROD;
+                Ok(())
+            })
+            .unwrap();
+            *b.add::<Region>().unwrap() = Region {
+                name: *b"DESC\0\0\0\0",
+                offset: 0x1_0000,
+                size: 0x1_0000,
+                measurement_group: 0,
+                version: 1,
+                flags: RegionFlags::new(),
+            };
+            let mut cur = b.finish().into_bytes(&buf).unwrap().len() / 4;
+            for _ in 0..unk_n {
+                buf[cur] = u32::from_le_bytes(*b"UNKN");
+                buf[cur + 1] = 1;
+                cur += 3;
+            }
+            buf[1] = (cur - 2) as u32;
+            let res = parse_and_validate_imgd_with_options(&buf.as_bytes()[..cur * 4], &opts, None);
+            if expect_ok {
+                assert_eq!(res.err(), None, "unexpected error at {unk_n}");
+            } else {
+                assert_eq!(res.err(), Some(ValidationError::MalformedTlvStream));
+            }
+        }
+
+        // 9. verify_all_measurements rejects mixed measure_deferred and empty group.
+        let mut mixed_def_buf = [0u32; 256];
+        let (imgd, mut mb) = TlvBuilder::new::<ImageDescriptor>(&mut mixed_def_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        *mb.add::<Region>().unwrap() = Region {
+            name: *b"REG1\0\0\0\0",
+            offset: 0,
+            size: 0x1000,
+            measurement_group: 1,
+            version: 1,
+            flags: RegionFlags::new().with_measure(true),
+        };
+        *mb.add::<Region>().unwrap() = Region {
+            name: *b"REG2\0\0\0\0",
+            offset: 0x1000,
+            size: 0x1000,
+            measurement_group: 1,
+            version: 1,
+            flags: RegionFlags::new()
+                .with_measure(true)
+                .with_measure_deferred(true),
+        };
+        mb.add_in::<Measurement, _>(|m, b| {
+            m.measurement_group = 1;
+            let _ = b.add::<Sha2_256Digest>()?;
+            Ok(())
+        })
+        .unwrap();
+        let mixed_def_bytes = mb.finish().into_bytes(&mixed_def_buf).unwrap();
+        let mixed_def_imgd = TlvData::overlay_bytes(mixed_def_bytes)
+            .unwrap()
+            .iter::<ImageDescriptor>()
+            .next()
+            .unwrap();
+        let dummy_flash = [0u8; 0x2000];
+        assert_eq!(
+            verify_all_measurements(
+                &mixed_def_imgd,
+                &SliceHasher(&dummy_flash),
+                MeasurementScope::All
+            ),
+            Err(ValidationError::InconsistentDeferredFlagInGroup { group: 1 })
+        );
+
+        let mut empty_grp_buf = [0u32; 128];
+        let (imgd, mut eb) = TlvBuilder::new::<ImageDescriptor>(&mut empty_grp_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        eb.add_in::<Measurement, _>(|m, b| {
+            m.measurement_group = 9;
+            let _ = b.add::<Sha2_256Digest>()?;
+            Ok(())
+        })
+        .unwrap();
+        let empty_grp_bytes = eb.finish().into_bytes(&empty_grp_buf).unwrap();
+        let empty_grp_imgd = TlvData::overlay_bytes(empty_grp_bytes)
+            .unwrap()
+            .iter::<ImageDescriptor>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            verify_all_measurements(
+                &empty_grp_imgd,
+                &SliceHasher(&dummy_flash),
+                MeasurementScope::All
+            ),
+            Err(ValidationError::MeasurementGroupMismatch { group: 9 })
+        );
+
+        // 10. ValidationError Display + core::error::Error smoke test (no_std).
+        struct BufWriter {
+            buf: [u8; 128],
+            len: usize,
+        }
+        impl core::fmt::Write for BufWriter {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let end = self.len.checked_add(bytes.len()).ok_or(core::fmt::Error)?;
+                let dst = self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+                dst.copy_from_slice(bytes);
+                self.len = end;
+                Ok(())
+            }
+        }
+        fn check_error_trait(e: &dyn core::error::Error, expected: &str) {
+            use core::fmt::Write;
+            let mut w = BufWriter {
+                buf: [0u8; 128],
+                len: 0,
+            };
+            write!(&mut w, "{e}").unwrap();
+            assert_eq!(&w.buf[..w.len], expected.as_bytes());
+        }
+        check_error_trait(
+            &ValidationError::WorkBufferTooSmall,
+            "work buffer too small",
+        );
+        check_error_trait(
+            &ValidationError::InvalidValidationOptions,
+            "invalid validation options",
+        );
+        check_error_trait(
+            &ValidationError::DescriptorOffsetMismatch { actual: 0x1000 },
+            "descriptor offset mismatch (actual=0x1000)",
+        );
+        check_error_trait(
+            &ValidationError::UnalignedRegion { index: 2 },
+            "unaligned region at index 2",
+        );
+        check_error_trait(
+            &ValidationError::RegionOverlap {
+                index_a: 1,
+                index_b: 3,
+            },
+            "overlapping regions at indices 1 and 3",
+        );
+        check_error_trait(
+            &ValidationError::CryptoBackendError(2),
+            "crypto backend error (2)",
+        );
+    }
+
+    #[test]
+    fn test_sigc_p384_unknown_forward_compat_and_krr_structural_bounds() {
+        use crypto_tlv::HybridP384MlDsa44PublicMaterial;
+        use crypto_tlv::HybridP384MlDsa44Signature;
+        use crypto_tlv::HybridP384SlhDsaPublicMaterial;
+        use crypto_tlv::HybridP384SlhDsaSignature;
+        use crypto_tlv::Kmac256Seal;
+        use crypto_tlv::P384PublicMaterial;
+        use crypto_tlv::P384Signature;
+        use crypto_tlv::Rsa2048PublicMaterial;
+        use crypto_tlv::Sha3_256Digest;
+        use key_rotation_tlv::KRSeal;
+        use key_rotation_tlv::LegacyImageFamily;
+        use key_rotation_tlv::SealedDescriptor;
+        use key_rotation_tlv::SignedDescriptor;
+
+        assert!(core::mem::size_of::<ValidationError>() <= 8);
+
+        // 1. validate_sigc_structure accepts matching P384, H+S3, M4P3, and unknown (FUTK, FUTS),
+        //    while verify_sigc_with_crypto returns UnsupportedCryptoAlgorithm for each.
+        let mut sigc_buf = [0u32; 4096];
+        let build_and_check_sigc =
+            |buf: &mut [u32],
+             add_pk: &dyn Fn(&mut TlvBuilder<'_>) -> Result<(), openprot_tlv::TlvError>,
+             add_sig: &dyn Fn(&mut TlvBuilder<'_>) -> Result<(), openprot_tlv::TlvError>|
+             -> Result<(), ValidationError> {
+                let (_, mut sb) = TlvBuilder::new::<SignatureContainer>(buf).unwrap();
+                sb.add_in::<PublicKey, _>(|pk, pb| {
+                    pk.key_domain = KeyDomain::PAYLOAD_PROD;
+                    add_pk(pb)
+                })
+                .unwrap();
+                sb.add_in::<Signature, _>(|_, sigb| add_sig(sigb)).unwrap();
+                let bytes = sb.finish().into_bytes(buf).unwrap();
+                let sigc = parse_and_validate_sigc(bytes)?;
+                assert_eq!(
+                    verify_sigc_with_crypto(&MockCrypto, b"msg", &sigc),
+                    Err(ValidationError::UnsupportedCryptoAlgorithm)
+                );
+                Ok(())
+            };
+
+        build_and_check_sigc(
+            &mut sigc_buf,
+            &|pb| {
+                let _ = pb.add::<P384PublicMaterial>()?;
+                Ok(())
+            },
+            &|sb| {
+                let _ = sb.add::<P384Signature>()?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        build_and_check_sigc(
+            &mut sigc_buf,
+            &|pb| {
+                let _ = pb.add::<HybridP384SlhDsaPublicMaterial>()?;
+                Ok(())
+            },
+            &|sb| {
+                let _ = sb.add::<HybridP384SlhDsaSignature>()?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        build_and_check_sigc(
+            &mut sigc_buf,
+            &|pb| {
+                let _ = pb.add::<HybridP384MlDsa44PublicMaterial>()?;
+                Ok(())
+            },
+            &|sb| {
+                let _ = sb.add::<HybridP384MlDsa44Signature>()?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Unknown future algorithm pair (FUTK, FUTS) passes validate_sigc_structure.
+        let fut_sigc: [u32; 13] = [
+            SignatureContainer::TAG,
+            11,
+            PublicKey::TAG,
+            4,
+            KeyDomain::PAYLOAD_PROD.0,
+            u32::from_le_bytes(*b"FUTK"),
+            1,
+            0x1234_5678,
+            Signature::TAG,
+            3,
+            u32::from_le_bytes(*b"FUTS"),
+            1,
+            0x8765_4321,
+        ];
+        let parsed_fut = parse_and_validate_sigc(fut_sigc.as_bytes()).unwrap();
+        assert_eq!(
+            verify_sigc_with_crypto(&MockCrypto, b"msg", &parsed_fut),
+            Err(ValidationError::UnsupportedCryptoAlgorithm)
+        );
+
+        // Mismatched pairs (P384 + P256, P384 + FUTS, FUTK + P256, RSA2048 + FUTS) rejected.
+        let mut bad_buf = [0u32; 512];
+        let (_, mut sb) = TlvBuilder::new::<SignatureContainer>(&mut bad_buf).unwrap();
+        sb.add_in::<PublicKey, _>(|pk, pb| {
+            pk.key_domain = KeyDomain::PAYLOAD_PROD;
+            let _ = pb.add::<P384PublicMaterial>()?;
+            Ok(())
+        })
+        .unwrap();
+        sb.add_in::<Signature, _>(|_, sigb| {
+            let _ = sigb.add::<P256Signature>()?;
+            Ok(())
+        })
+        .unwrap();
+        let bad_bytes = sb.finish().into_bytes(&bad_buf).unwrap();
+        assert_eq!(
+            parse_and_validate_sigc(bad_bytes).err(),
+            Some(ValidationError::MalformedSignatureContainer)
+        );
+
+        let mixed_known_unk: [u32; 28] = {
+            let mut w = [0u32; 28];
+            w[0] = SignatureContainer::TAG;
+            w[1] = 26;
+            w[2] = PublicKey::TAG;
+            w[3] = 19; // key_domain (1) + P256 (18)
+            w[4] = KeyDomain::PAYLOAD_PROD.0;
+            w[5] = P256PublicMaterial::TAG;
+            w[6] = 16;
+            w[23] = Signature::TAG;
+            w[24] = 3;
+            w[25] = u32::from_le_bytes(*b"FUTS");
+            w[26] = 1;
+            w
+        };
+        assert_eq!(
+            parse_and_validate_sigc(mixed_known_unk.as_bytes()).err(),
+            Some(ValidationError::MalformedSignatureContainer)
+        );
+
+        let mut rsa_unk = [0u32; 128];
+        rsa_unk[0] = SignatureContainer::TAG;
+        rsa_unk[2] = PublicKey::TAG;
+        rsa_unk[3] = 1 + 2 + (core::mem::size_of::<Rsa2048PublicMaterial>() as u32 / 4);
+        rsa_unk[4] = KeyDomain::PAYLOAD_PROD.0;
+        rsa_unk[5] = Rsa2048PublicMaterial::TAG;
+        rsa_unk[6] = core::mem::size_of::<Rsa2048PublicMaterial>() as u32 / 4;
+        let sign_pos = 2 + 2 + rsa_unk[3] as usize;
+        rsa_unk[sign_pos] = Signature::TAG;
+        rsa_unk[sign_pos + 1] = 3;
+        rsa_unk[sign_pos + 2] = u32::from_le_bytes(*b"FUTS");
+        rsa_unk[sign_pos + 3] = 1;
+        rsa_unk[1] = (sign_pos + 5 - 2) as u32;
+        assert_eq!(
+            parse_and_validate_sigc(rsa_unk[..sign_pos + 5].as_bytes()).err(),
+            Some(ValidationError::MalformedSignatureContainer)
+        );
+
+        // 2. KFIP accepts Sha2_256 + Sha3_256 (SHA-3 treated as unknown extension), rejects
+        //    version == 0, UNSPECIFIED KFIP domain, duplicate LGIF, and >64 unknown children.
+        let mut kfip_sh3 = [0u32; 40];
+        kfip_sh3[0] = KeyRotationRecord::TAG;
+        kfip_sh3[2] = 2;
+        kfip_sh3[3..5].as_mut_bytes().copy_from_slice(b"GOOGLE\0\0");
+        kfip_sh3[5..7]
+            .as_mut_bytes()
+            .copy_from_slice(b"FAM1\0\0\0\0");
+        kfip_sh3[7] = KeyFingerprint::TAG;
+        kfip_sh3[8] = 1 + 2 + 10 + 10; // key_domain + P256 hdr + SH22(10) + SH32(10)
+        kfip_sh3[9] = KeyDomain::PAYLOAD_PROD.0;
+        kfip_sh3[10] = P256Fingerprint::TAG;
+        kfip_sh3[11] = 20;
+        kfip_sh3[12] = Sha2_256Digest::TAG;
+        kfip_sh3[13] = 8;
+        kfip_sh3[22] = Sha3_256Digest::TAG;
+        kfip_sh3[23] = 8;
+        kfip_sh3[1] = 5 + 2 + kfip_sh3[8];
+        let total = 2 + kfip_sh3[1] as usize;
+        assert!(parse_and_validate_krr_root(kfip_sh3[..total].as_bytes()).is_ok());
+
+        // version == 0 rejected:
+        let mut krot_v0 = kfip_sh3;
+        krot_v0[2] = 0;
+        assert_eq!(
+            parse_and_validate_krr_root(krot_v0[..total].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // KFIP.key_domain == UNSPECIFIED rejected:
+        let mut krot_unspec = kfip_sh3;
+        krot_unspec[9] = KeyDomain::UNSPECIFIED.0;
+        assert_eq!(
+            parse_and_validate_krr_root(krot_unspec[..total].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // Duplicate LGIF rejected:
+        let mut dup_lgif = [0u32; 32];
+        let (k, mut kb) = TlvBuilder::new::<KeyRotationRecord>(&mut dup_lgif).unwrap();
+        k.version = 1;
+        k.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        k.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        kb.add::<LegacyImageFamily>().unwrap().family = 1;
+        kb.add::<LegacyImageFamily>().unwrap().family = 2;
+        let dup_lgif_bytes = kb.finish().into_bytes(&dup_lgif).unwrap();
+        assert_eq!(
+            parse_and_validate_krr_root(dup_lgif_bytes).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // 3. KRSL structural validation: missing SEAL, SEAL before KROT, duplicate SEAL,
+        //    bad Kmac256Seal size, empty SEAL, and valid KRSL.
+        let mut valid_krot_buf = [0u32; 32];
+        let (vk, vkb) = TlvBuilder::new::<KeyRotationRecord>(&mut valid_krot_buf).unwrap();
+        vk.version = 2;
+        vk.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        vk.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        let valid_krot_bytes = vkb.finish().into_bytes(&valid_krot_buf).unwrap();
+        let valid_krot = TlvData::overlay_bytes(valid_krot_bytes)
+            .unwrap()
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+
+        // Valid KRSL (KROT + single SEAL with Kmac256Seal):
+        let mut krsl_ok = [0u32; 64];
+        let (_, mut sb) = TlvBuilder::new::<SealedDescriptor>(&mut krsl_ok).unwrap();
+        sb.add_copy(&valid_krot).unwrap();
+        sb.add_in::<KRSeal, _>(|_, b| {
+            b.add::<Kmac256Seal>()?.data = [0xAAAA_AAAAu32; 8];
+            Ok(())
+        })
+        .unwrap();
+        let krsl_ok_bytes = sb.finish().into_bytes(&krsl_ok).unwrap();
+        assert!(parse_and_validate_krr_root(krsl_ok_bytes).is_ok());
+
+        // Missing SEAL rejected:
+        let mut krsl_no_seal = [0u32; 64];
+        let (_, mut sb) = TlvBuilder::new::<SealedDescriptor>(&mut krsl_no_seal).unwrap();
+        sb.add_copy(&valid_krot).unwrap();
+        let krsl_no_seal_bytes = sb.finish().into_bytes(&krsl_no_seal).unwrap();
+        assert_eq!(
+            parse_and_validate_krr_root(krsl_no_seal_bytes).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // SEAL before KROT rejected:
+        let mut krsl_reordered = [0u32; 64];
+        let (_, mut sb) = TlvBuilder::new::<SealedDescriptor>(&mut krsl_reordered).unwrap();
+        sb.add_in::<KRSeal, _>(|_, b| {
+            b.add::<Kmac256Seal>()?.data = [0xAAAA_AAAAu32; 8];
+            Ok(())
+        })
+        .unwrap();
+        sb.add_copy(&valid_krot).unwrap();
+        let krsl_reordered_bytes = sb.finish().into_bytes(&krsl_reordered).unwrap();
+        assert_eq!(
+            parse_and_validate_krr_root(krsl_reordered_bytes).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // Duplicate SEAL rejected:
+        let mut krsl_dup_seal = [0u32; 64];
+        let (_, mut sb) = TlvBuilder::new::<SealedDescriptor>(&mut krsl_dup_seal).unwrap();
+        sb.add_copy(&valid_krot).unwrap();
+        for _ in 0..2 {
+            sb.add_in::<KRSeal, _>(|_, b| {
+                b.add::<Kmac256Seal>()?.data = [0xAAAA_AAAAu32; 8];
+                Ok(())
+            })
+            .unwrap();
+        }
+        let krsl_dup_bytes = sb.finish().into_bytes(&krsl_dup_seal).unwrap();
+        assert_eq!(
+            parse_and_validate_krr_root(krsl_dup_bytes).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // Bad Kmac256Seal length (4 words instead of 8 words) rejected:
+        let mut krsl_bad_kmsl = [0u32; 64];
+        let krot_w = valid_krot_bytes.len() / 4;
+        krsl_bad_kmsl[0] = SealedDescriptor::TAG;
+        krsl_bad_kmsl[2..2 + krot_w]
+            .as_mut_bytes()
+            .copy_from_slice(valid_krot_bytes);
+        let seal_pos = 2 + krot_w;
+        krsl_bad_kmsl[seal_pos] = KRSeal::TAG;
+        krsl_bad_kmsl[seal_pos + 1] = 6; // KMSL hdr (2) + bad 4 words
+        krsl_bad_kmsl[seal_pos + 2] = Kmac256Seal::TAG;
+        krsl_bad_kmsl[seal_pos + 3] = 4;
+        krsl_bad_kmsl[1] = (krot_w + 8) as u32;
+        assert_eq!(
+            parse_and_validate_krr_root(krsl_bad_kmsl[..seal_pos + 8].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // 4. >MAX_UNKNOWN_CHILDREN rejected in VERS, KROT, KRSD, and KRSL.
+        let mut vers_unk = [0u32; 300];
+        vers_unk[0] = PayloadVersion::TAG;
+        vers_unk[3..5].as_mut_bytes().copy_from_slice(b"GOOGLE\0\0");
+        vers_unk[5..7]
+            .as_mut_bytes()
+            .copy_from_slice(b"FAM1\0\0\0\0");
+        vers_unk[7] = ImageDomain::PROD.0;
+        let mut cur = 10usize; // hdr(2) + PayloadVersion fixed(8)
+        for _ in 0..(MAX_UNKNOWN_CHILDREN + 1) {
+            vers_unk[cur] = u32::from_le_bytes(*b"UNKN");
+            vers_unk[cur + 1] = 1;
+            cur += 3;
+        }
+        vers_unk[1] = (cur - 2) as u32;
+        let vers_item = TlvData::overlay(&vers_unk[..cur])
+            .iter::<PayloadVersion>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_vers_item(&vers_item),
+            Err(ValidationError::MalformedTlvStream)
+        );
+
+        let mut krot_unk = [0u32; 300];
+        krot_unk[0] = KeyRotationRecord::TAG;
+        krot_unk[2] = 1;
+        krot_unk[3..5].as_mut_bytes().copy_from_slice(b"GOOGLE\0\0");
+        krot_unk[5..7]
+            .as_mut_bytes()
+            .copy_from_slice(b"FAM1\0\0\0\0");
+        let mut cur = 7usize;
+        for _ in 0..(MAX_UNKNOWN_CHILDREN + 1) {
+            krot_unk[cur] = u32::from_le_bytes(*b"UNKN");
+            krot_unk[cur + 1] = 1;
+            cur += 3;
+        }
+        krot_unk[1] = (cur - 2) as u32;
+        assert_eq!(
+            parse_and_validate_krr_root(krot_unk[..cur].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        let mut krsd_unk = [0u32; 400];
+        krsd_unk[0] = SignedDescriptor::TAG;
+        let mut cur = 2usize;
+        krsd_unk[cur..cur + krot_w]
+            .as_mut_bytes()
+            .copy_from_slice(valid_krot_bytes);
+        cur += krot_w;
+        krsd_unk[cur..cur + fut_sigc.len()].copy_from_slice(&fut_sigc);
+        cur += fut_sigc.len();
+        for _ in 0..(MAX_UNKNOWN_CHILDREN + 1) {
+            krsd_unk[cur] = u32::from_le_bytes(*b"UNKN");
+            krsd_unk[cur + 1] = 1;
+            cur += 3;
+        }
+        krsd_unk[1] = (cur - 2) as u32;
+        assert_eq!(
+            parse_and_validate_krr_root(krsd_unk[..cur].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // 5. imgc_total_len smaller than IMGD + 8 bytes rejected, and unknown TLV before VERS rejected.
+        let mut imgd_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut imgd_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        b.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.security_version = 1;
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"DESC\0\0\0\0",
+            offset: 0x1_0000,
+            size: 0x1_0000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+        let ok_imgd_bytes = b.finish().into_bytes(&imgd_buf).unwrap();
+        let too_small_imgc = ok_imgd_bytes.len() as u32; // missing +8 IMGC header
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                ok_imgd_bytes,
+                &ValidationOptions::default(),
+                Some(too_small_imgc),
+            )
+            .err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // Unknown sub-TLV before VERS inside IMGD rejected with OutOfOrderOrInterleavedSubTlv:
+        let ok_w = ok_imgd_bytes.len() / 4;
+        let mut unk_first = [0u32; 256];
+        // Copy IMGD header + fixed fields (7 words = 2 hdr + 5 data)
+        unk_first[..7].copy_from_slice(&imgd_buf[..7]);
+        unk_first[7] = u32::from_le_bytes(*b"UNKN");
+        unk_first[8] = 1;
+        unk_first[9] = 0;
+        let tail_w = ok_w - 7;
+        unk_first[10..10 + tail_w].copy_from_slice(&imgd_buf[7..ok_w]);
+        unk_first[1] = (5 + 3 + tail_w) as u32;
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                unk_first[..10 + tail_w].as_bytes(),
+                &ValidationOptions::default(),
+                None,
+            )
+            .err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
         );
     }
 }
