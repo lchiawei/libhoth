@@ -32,17 +32,24 @@ use openprot_imgdesc::DescriptorSource;
 use openprot_imgdesc::DescriptorVerifier;
 use openprot_imgdesc::HashAlgorithm;
 use openprot_imgdesc::ImgDescCrypto;
+use openprot_imgdesc::MAX_FIRMWARE_IMGD_WORDS;
+use openprot_imgdesc::MAX_STREAMED_SIGCS;
 use openprot_imgdesc::RegionHasher;
+use openprot_imgdesc::SIGC_WORK_WORDS;
 use openprot_imgdesc::SigcSpan;
+use openprot_imgdesc::SliceSource;
 use openprot_imgdesc::StructureValidator;
 use openprot_imgdesc::ValidationError;
 use openprot_imgdesc::ValidationOptions;
 use openprot_imgdesc::VerifiedSigcInfo;
 use openprot_imgdesc::parse_and_validate_krr_root;
+use openprot_imgdesc::peek_streamed_imgd_words;
+use openprot_imgdesc::stream_and_validate_imgc;
 use openprot_imgdesc::verify_imgd_sigc_with_crypto;
 use openprot_imgdesc::verify_krr_authorized_spans_streaming;
 use openprot_imgdesc::verify_self_consistent_sigcs_streaming;
 use openprot_imgdesc::verify_sigc_with_crypto;
+use openprot_tlv::TlvHeader;
 use openprot_tlv::TlvItem;
 use openprot_tlv::TlvQuery;
 use proto::crypto::PublicKeyExt;
@@ -50,6 +57,7 @@ use proto::crypto::PublicKeyKeyMaterial;
 use proto::crypto::SignatureContainerExt;
 use proto::key_rotation::SealedDescriptorExt;
 use proto::key_rotation::SignedDescriptorExt;
+use zerocopy::FromBytes;
 
 /// Distinct `ValidationError::CryptoBackendError` codes emitted by host BoringSSL adapters.
 pub const CRYPTO_BACKEND_ERR_P256: u32 = 1;
@@ -131,6 +139,44 @@ impl<'a> DescriptorVerifier for HostDescriptorVerifier<'a> {
             );
         }
         verify_self_consistent_sigcs_streaming(source, self, imgd, sigc_spans, work_buf)
+    }
+}
+
+/// Validates a standalone `IMGC` buffer through the unified streaming engine with dynamically
+/// sized `IMGD` and `SIGC` span buffers, returning `(raw_imgd_bytes, sigc_count)`.
+pub(crate) fn stream_validate_standalone_imgc(
+    bytes: &[u8],
+    options: &ValidationOptions,
+) -> core::result::Result<(Vec<u8>, usize), ValidationError> {
+    let source = SliceSource(bytes);
+    let imgd_words = peek_streamed_imgd_words(&source, 0)
+        .unwrap_or(MAX_FIRMWARE_IMGD_WORDS)
+        .max(MAX_FIRMWARE_IMGD_WORDS);
+    let imgc_total_words = bytes
+        .get(..size_of::<TlvHeader>())
+        .and_then(|hdr_bytes| TlvHeader::read_from_bytes(hdr_bytes).ok())
+        .map(|hdr| 2usize.saturating_add(usize::from(hdr.word_len)))
+        .unwrap_or(SIGC_WORK_WORDS);
+    let mut imgd_buf = vec![0u32; imgd_words];
+    let mut work_buf = vec![0u32; SIGC_WORK_WORDS.max(imgc_total_words)];
+    let validator = HostStructureValidator { options: *options };
+    let mut span_cap = MAX_STREAMED_SIGCS;
+    loop {
+        let mut spans = vec![SigcSpan::default(); span_cap];
+        match stream_and_validate_imgc(
+            &source,
+            0,
+            &validator,
+            &mut imgd_buf,
+            &mut work_buf,
+            &mut spans,
+        ) {
+            Ok((imgd, sigc_count)) => return Ok((imgd.container.as_bytes().to_vec(), sigc_count)),
+            Err(ValidationError::TooManySignatures) if span_cap < 256 => {
+                span_cap = (span_cap * 2).min(256);
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 

@@ -15,19 +15,41 @@
 //! JSON and Protobuf configuration schemas for `tlvtool imgdesc` (`layout.json` / `.pb`).
 
 use crate::crypto::to_hex;
+use crate::imgdesc::verifier::stream_validate_standalone_imgc;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
+use anyhow::Context;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
+use openprot_imgdesc::DEFAULT_LOCKDOWN_ALIGNMENT;
+use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
+use openprot_imgdesc::REGION_ALIGNMENT;
 use openprot_imgdesc::ValidationOptions;
 use openprot_imgdesc::extract_ascii_name;
+use openprot_imgdesc::parse_single_root;
+use openprot_imgdesc::validate_imgd_structure_with_options;
+use openprot_tlv::TlvItem;
+use openprot_tlv::TlvQuery;
+use proto::crypto::PublicKeyExt;
+use proto::crypto::PublicKeyKeyMaterial;
+use proto::crypto::SignatureContainerExt;
+use proto::crypto::SignatureExt;
+use proto::crypto::SignatureSignature;
+use proto::imgdesc::ImageDescriptorContainerExt;
+use proto::imgdesc::ImageDescriptorExt;
+use proto::imgdesc::ImageVersionExt;
+use proto::imgdesc::MeasurementDigest;
+use proto::imgdesc::MeasurementExt;
+use proto::imgdesc::PayloadVersionExt;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use serde::de;
+use zerocopy::IntoBytes;
 
 /// A `u32` value that can be written in JSON as either an integer (`65536`) or a hex/decimal
 /// string (`"0x00010000"`, `"65536"`), and serializes back to `"0x{:08x}"`.
@@ -363,4 +385,314 @@ pub fn format_fixed_name_lossless(bytes: &[u8; 8]) -> (String, bool) {
         return (utf8.to_string(), true);
     }
     (format!("hex:{}", to_hex(bytes)), true)
+}
+
+/// Decodes a binary `IMGC` or `IMGD` TLV buffer into a lossless [`ImgDescConfig`] structure
+/// suitable for JSON serialization (`tlvtool inspect --format json`) and key-free round-trip
+/// reconstruction (`tlvtool imgdesc build`).
+pub fn export_imgdesc_json_config(bytes: &[u8]) -> Result<ImgDescConfig> {
+    let first = parse_single_root(bytes)
+        .map_err(|e| anyhow!("Malformed TLV container in ImageDescriptor: {e:?}"))?;
+    let permissive = ValidationOptions::permissive();
+
+    let (imgd_item, mut sigc_items): (
+        TlvItem<'_, proto::imgdesc::ImageDescriptor>,
+        Vec<TlvItem<'_, proto::crypto::SignatureContainer>>,
+    ) = if let Some(imgc) = first.cast::<proto::imgdesc::ImageDescriptorContainer>() {
+        stream_validate_standalone_imgc(bytes, &permissive)
+            .map_err(|e| anyhow!("Invalid IMGC structure: {e:?}"))?;
+        let imgd = imgc
+            .descriptor()
+            .context("IMGC is missing ImageDescriptor (IMGD)")?;
+        let sigs = imgc.signature().collect();
+        (imgd, sigs)
+    } else if let Some(imgd) = first.cast::<proto::imgdesc::ImageDescriptor>() {
+        validate_imgd_structure_with_options(&imgd, &permissive, None)
+            .map_err(|e| anyhow!("Invalid IMGD structure: {e:?}"))?;
+        (imgd, Vec::new())
+    } else {
+        bail!("Expected 'IMGC' or 'IMGD' root container");
+    };
+
+    let ident_bytes = &imgd_item.data.identifier;
+    let ident_len = ident_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(ident_bytes.len());
+    let identifier = core::str::from_utf8(&ident_bytes[..ident_len])
+        .context("Invalid UTF-8 in IMGD.identifier")?
+        .to_string();
+
+    let vers = imgd_item
+        .version()
+        .context("IMGD is missing PayloadVersion (VERS)")?;
+    let (image_vendor, vendor_non_ascii) = format_fixed_name_lossless(&vers.data.image_vendor.name);
+    let (image_family, family_non_ascii) = format_fixed_name_lossless(&vers.data.image_family.name);
+    let mut allow_non_ascii_names = vendor_non_ascii || family_non_ascii;
+    let image_domain = format_image_domain(vers.data.image_domain)?;
+    let image_timestamp =
+        (u64::from(vers.data.image_timestamp.hi) << 32) | u64::from(vers.data.image_timestamp.lo);
+    let image_version = match vers.image_version() {
+        Some(iver) => Some(
+            core::str::from_utf8(iver.version())
+                .context("Invalid UTF-8 in IVER")?
+                .to_string(),
+        ),
+        None => None,
+    };
+
+    let descriptor_alignment = if ident_bytes == IMG_DESCRIPTOR_MAGIC
+        && !imgd_item
+            .data
+            .descriptor_offset
+            .is_multiple_of(DEFAULT_LOCKDOWN_ALIGNMENT)
+    {
+        if imgd_item
+            .data
+            .descriptor_offset
+            .is_multiple_of(REGION_ALIGNMENT)
+        {
+            Some(NumberOrHex(REGION_ALIGNMENT))
+        } else {
+            Some(NumberOrHex(4))
+        }
+    } else {
+        None
+    };
+
+    let mut min_region_align = REGION_ALIGNMENT;
+    let mut min_wp_align = DEFAULT_LOCKDOWN_ALIGNMENT;
+
+    let mut regions = Vec::new();
+    for reg in imgd_item.region() {
+        let (name, reg_non_ascii) = format_fixed_name_lossless(&reg.data.name);
+        allow_non_ascii_names |= reg_non_ascii;
+        if !reg.data.offset.is_multiple_of(REGION_ALIGNMENT)
+            || !reg.data.size.is_multiple_of(REGION_ALIGNMENT)
+        {
+            min_region_align = 4;
+        }
+        let f = reg.data.flags;
+        if f.write_protect()
+            && (!reg.data.offset.is_multiple_of(DEFAULT_LOCKDOWN_ALIGNMENT)
+                || !reg.data.size.is_multiple_of(DEFAULT_LOCKDOWN_ALIGNMENT))
+        {
+            if reg.data.offset.is_multiple_of(REGION_ALIGNMENT)
+                && reg.data.size.is_multiple_of(REGION_ALIGNMENT)
+            {
+                min_wp_align = min_wp_align.min(REGION_ALIGNMENT);
+            } else {
+                min_wp_align = 4;
+            }
+        }
+        regions.push(RegionConfig {
+            name,
+            offset: NumberOrHex(reg.data.offset),
+            size: NumberOrHex(reg.data.size),
+            measurement_group: reg.data.measurement_group,
+            version: reg.data.version,
+            flags: RegionFlagsConfig {
+                measure: f.measure(),
+                measure_deferred: f.measure_deferred(),
+                write_protect: f.write_protect(),
+                persistent: f.persistent(),
+                mailbox: f.mailbox(),
+                rot_private: f.rot_private(),
+                subregion: f.subregion(),
+            },
+            file: None,
+        });
+    }
+
+    let region_alignment =
+        (min_region_align != REGION_ALIGNMENT).then_some(NumberOrHex(min_region_align));
+    let write_protect_alignment =
+        (min_wp_align != DEFAULT_LOCKDOWN_ALIGNMENT).then_some(NumberOrHex(min_wp_align));
+
+    let mut measurements = Vec::new();
+    for meas in imgd_item.measurement() {
+        let (alg_str, digest_hex) = match meas.digest().context("MEAS is missing digest child")? {
+            MeasurementDigest::Sha2256(d) => ("SHA2_256", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha2384(d) => ("SHA2_384", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha2512(d) => ("SHA2_512", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha3256(d) => ("SHA3_256", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha3384(d) => ("SHA3_384", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha3512(d) => ("SHA3_512", to_hex(d.data.data.as_bytes())),
+        };
+        measurements.push(MeasurementConfig {
+            measurement_group: meas.data.measurement_group,
+            algorithm: alg_str.to_string(),
+            digest: Some(digest_hex),
+        });
+    }
+
+    let export_pkey = |pkey: &TlvItem<'_, proto::crypto::PublicKey>| -> Result<PublicKeyConfig> {
+        let key_domain = format_key_domain(pkey.data.key_domain)?;
+        match pkey
+            .key_material()
+            .context("PublicKey is missing key material")?
+        {
+            PublicKeyKeyMaterial::P256(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "P256".to_string(),
+                x: Some(to_hex(k.data.x.as_bytes())),
+                y: Some(to_hex(k.data.y.as_bytes())),
+                mldsa: None,
+                slhdsa: None,
+                modulus: None,
+            }),
+            PublicKeyKeyMaterial::Mldsa(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "ML44".to_string(),
+                x: None,
+                y: None,
+                mldsa: Some(to_hex(&k.data.mldsa)),
+                slhdsa: None,
+                modulus: None,
+            }),
+            PublicKeyKeyMaterial::HybridP256Mldsa(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "M4P2".to_string(),
+                x: Some(to_hex(k.data.x.as_bytes())),
+                y: Some(to_hex(k.data.y.as_bytes())),
+                mldsa: Some(to_hex(&k.data.mldsa)),
+                slhdsa: None,
+                modulus: None,
+            }),
+            PublicKeyKeyMaterial::Slhdsa(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "SPX+".to_string(),
+                x: None,
+                y: None,
+                mldsa: None,
+                slhdsa: Some(to_hex(k.data.slhdsa.as_bytes())),
+                modulus: None,
+            }),
+            PublicKeyKeyMaterial::HybridP256Slhdsa(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "H+S2".to_string(),
+                x: Some(to_hex(k.data.x.as_bytes())),
+                y: Some(to_hex(k.data.y.as_bytes())),
+                mldsa: None,
+                slhdsa: Some(to_hex(k.data.slhdsa.as_bytes())),
+                modulus: None,
+            }),
+            PublicKeyKeyMaterial::Rsa2048(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "RSA2".to_string(),
+                x: None,
+                y: None,
+                mldsa: None,
+                slhdsa: None,
+                modulus: Some(to_hex(&k.data.modulus)),
+            }),
+            PublicKeyKeyMaterial::Rsa3072(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "RSA3".to_string(),
+                x: None,
+                y: None,
+                mldsa: None,
+                slhdsa: None,
+                modulus: Some(to_hex(&k.data.modulus)),
+            }),
+            PublicKeyKeyMaterial::Rsa4096(k) => Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "RSA4".to_string(),
+                x: None,
+                y: None,
+                mldsa: None,
+                slhdsa: None,
+                modulus: Some(to_hex(&k.data.modulus)),
+            }),
+            PublicKeyKeyMaterial::P384(_)
+            | PublicKeyKeyMaterial::HybridP384Slhdsa(_)
+            | PublicKeyKeyMaterial::HybridP384Mldsa(_) => {
+                bail!("P-384 public key export is not supported yet")
+            }
+        }
+    };
+
+    let mut public_keys = Vec::new();
+    for pk in imgd_item.public_key() {
+        public_keys.push(export_pkey(&pk)?);
+    }
+
+    let mut signatures = Vec::new();
+    for sigc in sigc_items.drain(..) {
+        let pkey = sigc.public_key().context("SIGC is missing PublicKey")?;
+        let sign = sigc.signature().context("SIGC is missing Signature")?;
+        let pk_cfg = export_pkey(&pkey)?;
+        let sig_cfg = match sign
+            .signature()
+            .context("Signature is missing signature material")?
+        {
+            SignatureSignature::P256(s) => SignatureDataConfig {
+                algorithm: "P256".to_string(),
+                r: Some(to_hex(s.data.r.as_bytes())),
+                s: Some(to_hex(s.data.s.as_bytes())),
+                mldsa: None,
+                slhdsa: None,
+            },
+            SignatureSignature::Mldsa(s) => SignatureDataConfig {
+                algorithm: "ML44".to_string(),
+                r: None,
+                s: None,
+                mldsa: Some(to_hex(&s.data.mldsa)),
+                slhdsa: None,
+            },
+            SignatureSignature::HybridP256Mldsa(s) => SignatureDataConfig {
+                algorithm: "M4P2".to_string(),
+                r: Some(to_hex(s.data.r.as_bytes())),
+                s: Some(to_hex(s.data.s.as_bytes())),
+                mldsa: Some(to_hex(&s.data.mldsa)),
+                slhdsa: None,
+            },
+            SignatureSignature::Slhdsa(s) => SignatureDataConfig {
+                algorithm: "SPX+".to_string(),
+                r: None,
+                s: None,
+                mldsa: None,
+                slhdsa: Some(to_hex(s.data.slhdsa.as_bytes())),
+            },
+            SignatureSignature::HybridP256Slhdsa(s) => SignatureDataConfig {
+                algorithm: "H+S2".to_string(),
+                r: Some(to_hex(s.data.r.as_bytes())),
+                s: Some(to_hex(s.data.s.as_bytes())),
+                mldsa: None,
+                slhdsa: Some(to_hex(s.data.slhdsa.as_bytes())),
+            },
+            SignatureSignature::P384(_)
+            | SignatureSignature::HybridP384Slhdsa(_)
+            | SignatureSignature::HybridP384Mldsa(_) => {
+                bail!("P-384 signature export is not supported yet")
+            }
+        };
+        signatures.push(SignatureContainerConfig {
+            public_key: pk_cfg,
+            signature: sig_cfg,
+        });
+    }
+
+    Ok(ImgDescConfig {
+        identifier,
+        descriptor_offset: NumberOrHex(imgd_item.data.descriptor_offset),
+        flash_size: None,
+        descriptor_alignment,
+        region_alignment,
+        write_protect_alignment,
+        max_imgd_size: None,
+        allow_non_ascii_names,
+        version: PayloadVersionConfig {
+            security_version: vers.data.security_version,
+            image_vendor,
+            image_family,
+            image_domain,
+            image_timestamp,
+            image_version,
+        },
+        regions,
+        measurements,
+        public_keys,
+        signatures,
+    })
 }

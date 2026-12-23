@@ -18,6 +18,7 @@ pub mod config;
 pub mod verifier;
 
 pub use config::ImgDescConfig;
+pub use config::export_imgdesc_json_config;
 pub use verifier::HostCrypto;
 pub use verifier::HostDescriptorVerifier;
 pub use verifier::HostStructureValidator;
