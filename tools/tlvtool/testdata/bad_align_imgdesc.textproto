@@ -1,0 +1,24 @@
+# proto-file: shared/openprot/proto/imgdesc.proto
+# proto-message: openprot.imgdesc.ImageDescriptor
+
+identifier: "ImageDescriptor"
+descriptor_offset: 0x00002000
+
+version {
+  security_version: 1
+  image_vendor { name: "GOOGLE" }
+  image_family { name: "日本" }
+  image_domain: IMAGE_DOMAIN_PROD
+  image_timestamp { lo: 1760000000 hi: 0 }
+}
+
+region {
+  name: "IMGDESC"
+  offset: 0x00002000
+  size: 0x00004000
+  measurement_group: 0
+  version: 1
+  flags {
+    write_protect: true
+  }
+}

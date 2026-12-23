@@ -1,0 +1,50 @@
+# proto-file: shared/openprot/proto/imgdesc.proto
+# proto-message: openprot.imgdesc.ImageDescriptor
+
+identifier: "ImageDescriptor"
+descriptor_offset: 0x00010000
+
+version {
+  security_version: 5
+  image_vendor { name: "GOOGLE" }
+  image_family { name: "TESTFAM" }
+  image_domain: IMAGE_DOMAIN_PROD
+  image_timestamp { lo: 1760000000 hi: 0 }
+  image_version { version: "testimg-pb-1.0" }
+}
+
+region {
+  name: "RO_BOOT"
+  offset: 0x00000000
+  size: 0x00010000
+  measurement_group: 1
+  version: 1
+  flags {
+    measure: true
+    write_protect: true
+  }
+}
+
+region {
+  name: "IMGDESC"
+  offset: 0x00010000
+  size: 0x00010000
+  measurement_group: 0
+  version: 1
+  flags {
+    write_protect: true
+  }
+}
+
+region {
+  name: "APP_TXT"
+  offset: 0x00020000
+  size: 0x00010000
+  measurement_group: 2
+  version: 1
+  flags {
+    measure: true
+    measure_deferred: true
+    write_protect: true
+  }
+}

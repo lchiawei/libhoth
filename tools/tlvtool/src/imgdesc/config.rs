@@ -24,6 +24,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use anyhow::ensure;
 use openprot_imgdesc::DEFAULT_LOCKDOWN_ALIGNMENT;
 use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
 use openprot_imgdesc::REGION_ALIGNMENT;
@@ -44,6 +45,7 @@ use proto::imgdesc::ImageVersionExt;
 use proto::imgdesc::MeasurementDigest;
 use proto::imgdesc::MeasurementExt;
 use proto::imgdesc::PayloadVersionExt;
+use protobuf::Parse;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -695,4 +697,386 @@ pub fn export_imgdesc_json_config(bytes: &[u8]) -> Result<ImgDescConfig> {
         public_keys,
         signatures,
     })
+}
+
+fn normalize_proto_fixed_name_8(s: &str) -> String {
+    if s.len() <= 8 {
+        s.trim_end_matches('\0').to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn format_proto_image_domain(domain: imgdesc_rust_proto::ImageDomain) -> Result<String> {
+    if domain == imgdesc_rust_proto::ImageDomain::Prod {
+        Ok("PROD".to_string())
+    } else if domain == imgdesc_rust_proto::ImageDomain::Dev {
+        Ok("DEV".to_string())
+    } else if domain == imgdesc_rust_proto::ImageDomain::Test {
+        Ok("TEST".to_string())
+    } else {
+        bail!("Unsupported or unspecified ImageDomain in protobuf: {domain:?}");
+    }
+}
+
+fn format_proto_key_domain(domain: crypto_rust_proto::KeyDomain) -> Result<String> {
+    if domain == crypto_rust_proto::KeyDomain::PayloadProd {
+        Ok("prod".to_string())
+    } else if domain == crypto_rust_proto::KeyDomain::PayloadDev {
+        Ok("dev".to_string())
+    } else if domain == crypto_rust_proto::KeyDomain::PayloadTest {
+        Ok("test".to_string())
+    } else if domain == crypto_rust_proto::KeyDomain::BiosProd {
+        Ok("bios_prod".to_string())
+    } else if domain == crypto_rust_proto::KeyDomain::BiosDev {
+        Ok("bios_dev".to_string())
+    } else if domain == crypto_rust_proto::KeyDomain::Rotr {
+        Ok("rotr".to_string())
+    } else {
+        bail!("Unsupported or unspecified KeyDomain in protobuf: {domain:?}");
+    }
+}
+
+fn export_proto_public_key(pkey: crypto_rust_proto::PublicKeyView<'_>) -> Result<PublicKeyConfig> {
+    let key_domain = format_proto_key_domain(pkey.key_domain())?;
+    match pkey.key_material() {
+        crypto_rust_proto::public_key::KeyMaterialOneof::P256(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "P256".to_string(),
+            x: Some(to_hex(k.x())),
+            y: Some(to_hex(k.y())),
+            mldsa: None,
+            slhdsa: None,
+            modulus: None,
+        }),
+        crypto_rust_proto::public_key::KeyMaterialOneof::Mldsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "ML44".to_string(),
+            x: None,
+            y: None,
+            mldsa: Some(to_hex(k.mldsa())),
+            slhdsa: None,
+            modulus: None,
+        }),
+        crypto_rust_proto::public_key::KeyMaterialOneof::HybridP256Mldsa(k) => {
+            Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "M4P2".to_string(),
+                x: Some(to_hex(k.x())),
+                y: Some(to_hex(k.y())),
+                mldsa: Some(to_hex(k.mldsa())),
+                slhdsa: None,
+                modulus: None,
+            })
+        }
+        crypto_rust_proto::public_key::KeyMaterialOneof::Slhdsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "SPX+".to_string(),
+            x: None,
+            y: None,
+            mldsa: None,
+            slhdsa: Some(to_hex(k.slhdsa())),
+            modulus: None,
+        }),
+        crypto_rust_proto::public_key::KeyMaterialOneof::HybridP256Slhdsa(k) => {
+            Ok(PublicKeyConfig {
+                key_domain,
+                algorithm: "H+S2".to_string(),
+                x: Some(to_hex(k.x())),
+                y: Some(to_hex(k.y())),
+                mldsa: None,
+                slhdsa: Some(to_hex(k.slhdsa())),
+                modulus: None,
+            })
+        }
+        crypto_rust_proto::public_key::KeyMaterialOneof::Rsa2048(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "RSA2".to_string(),
+            x: None,
+            y: None,
+            mldsa: None,
+            slhdsa: None,
+            modulus: Some(to_hex(k.modulus())),
+        }),
+        crypto_rust_proto::public_key::KeyMaterialOneof::Rsa3072(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "RSA3".to_string(),
+            x: None,
+            y: None,
+            mldsa: None,
+            slhdsa: None,
+            modulus: Some(to_hex(k.modulus())),
+        }),
+        crypto_rust_proto::public_key::KeyMaterialOneof::Rsa4096(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "RSA4".to_string(),
+            x: None,
+            y: None,
+            mldsa: None,
+            slhdsa: None,
+            modulus: Some(to_hex(k.modulus())),
+        }),
+        crypto_rust_proto::public_key::KeyMaterialOneof::P384(_)
+        | crypto_rust_proto::public_key::KeyMaterialOneof::HybridP384Slhdsa(_)
+        | crypto_rust_proto::public_key::KeyMaterialOneof::HybridP384Mldsa(_) => {
+            bail!("P-384 / hybrid P-384 PublicKey is not yet supported for JSON export")
+        }
+        _ => bail!("PublicKey protobuf is missing key_material"),
+    }
+}
+
+fn export_proto_signature_container(
+    sigc: crypto_rust_proto::SignatureContainerView<'_>,
+) -> Result<SignatureContainerConfig> {
+    let pkey = sigc
+        .public_key_opt()
+        .context("SignatureContainer protobuf is missing public_key")?;
+    let sign = sigc
+        .signature_opt()
+        .context("SignatureContainer protobuf is missing signature")?;
+    let public_key = export_proto_public_key(pkey)?;
+    let signature = match sign.signature() {
+        crypto_rust_proto::signature::SignatureOneof::P256(s) => SignatureDataConfig {
+            algorithm: "P256".to_string(),
+            r: Some(to_hex(s.r())),
+            s: Some(to_hex(s.s())),
+            mldsa: None,
+            slhdsa: None,
+        },
+        crypto_rust_proto::signature::SignatureOneof::Mldsa(s) => SignatureDataConfig {
+            algorithm: "ML44".to_string(),
+            r: None,
+            s: None,
+            mldsa: Some(to_hex(s.mldsa())),
+            slhdsa: None,
+        },
+        crypto_rust_proto::signature::SignatureOneof::HybridP256Mldsa(s) => SignatureDataConfig {
+            algorithm: "M4P2".to_string(),
+            r: Some(to_hex(s.r())),
+            s: Some(to_hex(s.s())),
+            mldsa: Some(to_hex(s.mldsa())),
+            slhdsa: None,
+        },
+        crypto_rust_proto::signature::SignatureOneof::Slhdsa(s) => SignatureDataConfig {
+            algorithm: "SPX+".to_string(),
+            r: None,
+            s: None,
+            mldsa: None,
+            slhdsa: Some(to_hex(s.slhdsa())),
+        },
+        crypto_rust_proto::signature::SignatureOneof::HybridP256Slhdsa(s) => SignatureDataConfig {
+            algorithm: "H+S2".to_string(),
+            r: Some(to_hex(s.r())),
+            s: Some(to_hex(s.s())),
+            mldsa: None,
+            slhdsa: Some(to_hex(s.slhdsa())),
+        },
+        crypto_rust_proto::signature::SignatureOneof::P384(_)
+        | crypto_rust_proto::signature::SignatureOneof::HybridP384Slhdsa(_)
+        | crypto_rust_proto::signature::SignatureOneof::HybridP384Mldsa(_) => {
+            bail!("P-384 / hybrid P-384 Signature is not yet supported for JSON export")
+        }
+        _ => bail!("Signature protobuf is missing signature material"),
+    };
+    Ok(SignatureContainerConfig {
+        public_key,
+        signature,
+    })
+}
+
+fn imgdesc_config_from_proto_view<'a>(
+    desc: imgdesc_rust_proto::ImageDescriptorView<'_>,
+    sig_views: impl Iterator<Item = crypto_rust_proto::SignatureContainerView<'a>>,
+) -> Result<ImgDescConfig> {
+    let raw_ident = desc
+        .identifier()
+        .to_str()
+        .context("Invalid UTF-8 in ImageDescriptor.identifier")?;
+    let identifier = if raw_ident.as_bytes() == IMG_DESCRIPTOR_MAGIC {
+        "ImageDescriptor".to_string()
+    } else {
+        raw_ident.to_string()
+    };
+
+    ensure!(
+        desc.has_version(),
+        "ImageDescriptor protobuf is missing PayloadVersion (version)"
+    );
+    let vers = desc.version();
+    let image_vendor = normalize_proto_fixed_name_8(
+        vers.image_vendor()
+            .name()
+            .to_str()
+            .context("Invalid UTF-8 in PayloadVersion.image_vendor")?,
+    );
+    let image_family = normalize_proto_fixed_name_8(
+        vers.image_family()
+            .name()
+            .to_str()
+            .context("Invalid UTF-8 in PayloadVersion.image_family")?,
+    );
+    let image_domain = format_proto_image_domain(vers.image_domain())?;
+    let image_timestamp =
+        (u64::from(vers.image_timestamp().hi()) << 32) | u64::from(vers.image_timestamp().lo());
+    let image_version = if vers.has_image_version() {
+        Some(
+            core::str::from_utf8(vers.image_version().version())
+                .context("Invalid UTF-8 in PayloadVersion.image_version")?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let mut regions = Vec::new();
+    for reg in desc.region() {
+        let name = normalize_proto_fixed_name_8(
+            reg.name()
+                .to_str()
+                .context("Invalid UTF-8 in Region.name")?,
+        );
+        let f = reg.flags();
+        ensure!(
+            f._reserved() == 0,
+            "Region '{name}' has reserved flag bits set in protobuf"
+        );
+        regions.push(RegionConfig {
+            name,
+            offset: NumberOrHex(reg.offset()),
+            size: NumberOrHex(reg.size()),
+            measurement_group: reg.measurement_group(),
+            version: reg.version(),
+            flags: RegionFlagsConfig {
+                measure: f.measure(),
+                measure_deferred: f.measure_deferred(),
+                write_protect: f.write_protect(),
+                persistent: f.persistent(),
+                mailbox: f.mailbox(),
+                rot_private: f.rot_private(),
+                subregion: f.subregion(),
+            },
+            file: None,
+        });
+    }
+
+    let mut measurements = Vec::new();
+    for meas in desc.measurement() {
+        let (alg_str, raw_data): (&str, &[u8]) = match meas.digest() {
+            imgdesc_rust_proto::measurement::DigestOneof::Sha2256(d) => ("SHA2_256", d.data()),
+            imgdesc_rust_proto::measurement::DigestOneof::Sha2384(d) => ("SHA2_384", d.data()),
+            imgdesc_rust_proto::measurement::DigestOneof::Sha2512(d) => ("SHA2_512", d.data()),
+            imgdesc_rust_proto::measurement::DigestOneof::Sha3256(d) => ("SHA3_256", d.data()),
+            imgdesc_rust_proto::measurement::DigestOneof::Sha3384(d) => ("SHA3_384", d.data()),
+            imgdesc_rust_proto::measurement::DigestOneof::Sha3512(d) => ("SHA3_512", d.data()),
+            imgdesc_rust_proto::measurement::DigestOneof::not_set(_) => ("SHA2_256", &[]),
+            _ => bail!(
+                "Unsupported Measurement digest variant for group {}",
+                meas.measurement_group()
+            ),
+        };
+        let digest = (!raw_data.is_empty()).then(|| to_hex(raw_data));
+        measurements.push(MeasurementConfig {
+            measurement_group: meas.measurement_group(),
+            algorithm: alg_str.to_string(),
+            digest,
+        });
+    }
+
+    let mut public_keys = Vec::new();
+    for pk in desc.public_key() {
+        public_keys.push(export_proto_public_key(pk)?);
+    }
+
+    let mut signatures = Vec::new();
+    for sigc in sig_views {
+        signatures.push(export_proto_signature_container(sigc)?);
+    }
+
+    Ok(ImgDescConfig {
+        identifier,
+        descriptor_offset: NumberOrHex(desc.descriptor_offset()),
+        flash_size: None,
+        descriptor_alignment: None,
+        region_alignment: None,
+        write_protect_alignment: None,
+        max_imgd_size: None,
+        allow_non_ascii_names: false,
+        version: PayloadVersionConfig {
+            security_version: vers.security_version(),
+            image_vendor,
+            image_family,
+            image_domain,
+            image_timestamp,
+            image_version,
+        },
+        regions,
+        measurements,
+        public_keys,
+        signatures,
+    })
+}
+
+/// Decodes a binary Protobuf `ImageDescriptor` or `ImageDescriptorContainer` into an
+/// [`ImgDescConfig`] with strict default validation settings (no auto-relaxation of alignments
+/// or ASCII name rules, and allowing pre-measurement descriptors and unsigned containers).
+pub fn imgdesc_config_from_protobuf_bytes(pb_bytes: &[u8]) -> Result<ImgDescConfig> {
+    let container_res = imgdesc_rust_proto::ImageDescriptorContainer::parse(pb_bytes);
+    let desc_res = imgdesc_rust_proto::ImageDescriptor::parse(pb_bytes);
+
+    let (container_opt, container_err) = match container_res {
+        Ok(c) => (Some(c), None),
+        Err(e) => (None, Some(e)),
+    };
+    let (desc_opt, desc_err) = match desc_res {
+        Ok(d) => (Some(d), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    let desc_has_body = desc_opt.as_ref().is_some_and(|d| {
+        d.has_version()
+            || !d.region().is_empty()
+            || !d.measurement().is_empty()
+            || !d.public_key().is_empty()
+    });
+    let container_has_sigs = container_opt
+        .as_ref()
+        .is_some_and(|c| !c.signature().is_empty());
+    let container_has_desc = container_opt.as_ref().is_some_and(|c| {
+        c.has_descriptor()
+            && (c.descriptor().has_version()
+                || !c.descriptor().identifier().is_empty()
+                || !c.descriptor().region().is_empty()
+                || !c.signature().is_empty())
+    });
+
+    // Reject ambiguous/merged payloads carrying both top-level ImageDescriptor body
+    // fields and ImageDescriptorContainer fields (field 1 shares wire type 2).
+    ensure!(
+        !(desc_has_body && (container_has_sigs || container_has_desc)),
+        "Ambiguous protobuf payload: contains both ImageDescriptor body fields and ImageDescriptorContainer fields"
+    );
+
+    if container_has_desc && let Some(container) = &container_opt {
+        return imgdesc_config_from_proto_view(
+            container.descriptor(),
+            container.signature().into_iter(),
+        );
+    }
+    if let Some(desc) = &desc_opt
+        && (desc_has_body || !desc.identifier().is_empty())
+    {
+        return imgdesc_config_from_proto_view(desc.as_view(), core::iter::empty());
+    }
+
+    bail!(
+        "Failed to parse .pb bytes as openprot.imgdesc.ImageDescriptor ({}) or ImageDescriptorContainer ({})",
+        desc_err.as_ref().map_or_else(
+            || "empty/unrecognized message".to_string(),
+            |e| format!("{e}")
+        ),
+        container_err.as_ref().map_or_else(
+            || "empty/unrecognized message".to_string(),
+            |e| format!("{e}")
+        ),
+    )
 }

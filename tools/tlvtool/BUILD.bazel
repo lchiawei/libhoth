@@ -14,6 +14,7 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load(":imgdesc.bzl", "imgdesc_textproto_to_pb")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -22,6 +23,18 @@ cc_library(
     srcs = ["src/bssl_wrapper.c"],
     hdrs = ["src/bssl_wrapper.h"],
     deps = ["@boringssl//:crypto"],
+)
+
+imgdesc_textproto_to_pb(
+    name = "sample_imgdesc_pb",
+    src = "testdata/sample_imgdesc.textproto",
+    visibility = ["//visibility:private"],
+)
+
+imgdesc_textproto_to_pb(
+    name = "bad_align_imgdesc_pb",
+    src = "testdata/bad_align_imgdesc.textproto",
+    visibility = ["//visibility:private"],
 )
 
 rust_library(
@@ -82,5 +95,13 @@ rust_binary(
 rust_test(
     name = "tlvtool_test",
     crate = ":tlvtool_lib",
+    data = [
+        ":bad_align_imgdesc_pb",
+        ":sample_imgdesc_pb",
+    ],
     edition = "2024",
+    env = {
+        "BAD_ALIGN_IMGDESC_PB": "$(rootpath :bad_align_imgdesc_pb)",
+        "SAMPLE_IMGDESC_PB": "$(rootpath :sample_imgdesc_pb)",
+    },
 )
