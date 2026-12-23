@@ -15,5 +15,12 @@
 //! `ImageDescriptor` 2.0 (`IMGD` / `IMGC`) host tooling modules.
 
 pub mod config;
+pub mod verifier;
 
 pub use config::ImgDescConfig;
+pub use verifier::HostCrypto;
+pub use verifier::HostDescriptorVerifier;
+pub use verifier::HostStructureValidator;
+pub use verifier::SliceRegionHasher;
+pub use verifier::parse_and_verify_krr;
+pub use verifier::parse_and_verify_krr_with_pin;
