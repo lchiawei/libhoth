@@ -65,6 +65,7 @@ rust_library(
         "//shared/openprot/proto:crypto_rust_proto",
         "//shared/openprot/proto:crypto_tlv",
         "//shared/openprot/proto:identity_rust_proto",
+        "//shared/openprot/proto:imgdesc_descriptor",
         "//shared/openprot/proto:imgdesc_rust_proto",
         "//shared/openprot/proto:key_rotation_descriptor",
         "//shared/openprot/proto:key_rotation_rust_proto",

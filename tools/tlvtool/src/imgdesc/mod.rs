@@ -19,6 +19,9 @@ pub mod composer;
 pub mod config;
 pub mod verifier;
 
+pub use builder::LocalSoftwareSigner;
+pub use builder::SignerError;
+pub use builder::UnsignedImgDesc;
 pub use composer::compose_flash_image;
 pub use composer::stamp_descriptor_into_image;
 pub use config::ImgDescConfig;
