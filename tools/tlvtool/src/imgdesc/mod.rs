@@ -26,8 +26,11 @@ pub use verifier::HostCrypto;
 pub use verifier::HostDescriptorVerifier;
 pub use verifier::HostStructureValidator;
 pub use verifier::SliceRegionHasher;
-pub use verifier::parse_and_verify_krr;
-pub use verifier::parse_and_verify_krr_with_pin;
+pub use verifier::VerificationReport;
+pub use verifier::VerifyOptions;
+pub use verifier::scan_flash_for_imgdesc;
+pub use verifier::try_extract_imgc_or_imgd_at;
+pub use verifier::verify_imgdesc_bytes;
 
 #[cfg(test)]
 mod tests {
