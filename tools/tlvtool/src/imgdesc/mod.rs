@@ -14,6 +14,7 @@
 
 //! `ImageDescriptor` 2.0 (`IMGD` / `IMGC`) host tooling modules.
 
+pub mod builder;
 pub mod composer;
 pub mod config;
 pub mod verifier;

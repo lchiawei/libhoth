@@ -44,6 +44,7 @@ rust_library(
         "src/builder.rs",
         "src/cli.rs",
         "src/crypto.rs",
+        "src/imgdesc/builder.rs",
         "src/imgdesc/composer.rs",
         "src/imgdesc/config.rs",
         "src/imgdesc/mod.rs",
