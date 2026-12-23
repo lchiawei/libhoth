@@ -14,9 +14,12 @@
 
 //! `ImageDescriptor` 2.0 (`IMGD` / `IMGC`) host tooling modules.
 
+pub mod composer;
 pub mod config;
 pub mod verifier;
 
+pub use composer::compose_flash_image;
+pub use composer::stamp_descriptor_into_image;
 pub use config::ImgDescConfig;
 pub use config::export_imgdesc_json_config;
 pub use verifier::HostCrypto;
@@ -25,3 +28,96 @@ pub use verifier::HostStructureValidator;
 pub use verifier::SliceRegionHasher;
 pub use verifier::parse_and_verify_krr;
 pub use verifier::parse_and_verify_krr_with_pin;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_composer_u32_overflow_zero_size_and_base_image_sizing() {
+        let overflow_json = r#"{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00010000",
+            "version": {
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD"
+            },
+            "regions": [
+                {
+                    "name": "OVERFLOW",
+                    "offset": "0xfffff000",
+                    "size": "0x00002000",
+                    "flags": {}
+                }
+            ]
+        }"#;
+        let cfg: ImgDescConfig = serde_json::from_str(overflow_json).unwrap();
+        // Must fail immediately on u32 checked_add without allocating ~4 GiB:
+        let err = composer::compute_target_image_len(&cfg, None).unwrap_err();
+        assert!(format!("{err:#}").contains("overflows u32"), "{err:#}");
+        assert!(composer::read_region_bytes(&cfg.regions[0], None, Some(&[0xFF; 0x1000])).is_err());
+
+        // Zero-size region rejected early:
+        let zero_json = r#"{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00010000",
+            "version": {
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD"
+            },
+            "regions": [
+                { "name": "ZERO", "offset": "0x00010000", "size": "0x0", "flags": {} }
+            ]
+        }"#;
+        let zero_cfg: ImgDescConfig = serde_json::from_str(zero_json).unwrap();
+        assert!(composer::compute_target_image_len(&zero_cfg, None).is_err());
+        assert!(composer::read_region_bytes(&zero_cfg.regions[0], None, None).is_err());
+
+        // base_image larger than configured flash_size must be rejected:
+        let sized_json = r#"{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00010000",
+            "flash_size": "0x00020000",
+            "version": {
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD"
+            },
+            "regions": [
+                { "name": "IMGDESC", "offset": "0x00010000", "size": "0x00010000", "flags": {} }
+            ]
+        }"#;
+        let sized_cfg: ImgDescConfig = serde_json::from_str(sized_json).unwrap();
+        assert!(composer::compute_target_image_len(&sized_cfg, Some(&[0xFF; 0x3_0000])).is_err());
+        assert_eq!(
+            composer::compute_target_image_len(&sized_cfg, Some(&[0xFF; 0x2_0000])).unwrap(),
+            0x2_0000
+        );
+
+        // flash_size = None with base_image smaller than region end must NOT silently pad:
+        let unsized_json = r#"{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00010000",
+            "version": {
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD"
+            },
+            "regions": [
+                { "name": "IMGDESC", "offset": "0x00010000", "size": "0x00020000", "flags": {} }
+            ]
+        }"#;
+        let unsized_cfg: ImgDescConfig = serde_json::from_str(unsized_json).unwrap();
+        assert!(composer::compute_target_image_len(&unsized_cfg, Some(&[0xFF; 0x2_0000])).is_err());
+        assert_eq!(
+            composer::compute_target_image_len(&unsized_cfg, Some(&[0xFF; 0x3_0000])).unwrap(),
+            0x3_0000
+        );
+        assert_eq!(
+            composer::compute_target_image_len(&unsized_cfg, None).unwrap(),
+            0x3_0000
+        );
+    }
+}
