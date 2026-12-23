@@ -16,6 +16,7 @@ load("@rules_rust//rust:defs.bzl", "rust_test")
 
 rust_test(
     name = "cli_test",
+    size = "small",
     srcs = ["cli_test.rs"],
     data = ["//tools/tlvtool"],
     edition = "2024",
@@ -26,6 +27,7 @@ rust_test(
 #   UPDATE_GOLDEN=1 bazel run //tools/tlvtool/tests:inspect_test
 rust_test(
     name = "inspect_test",
+    size = "small",
     srcs = ["inspect_test.rs"],
     compile_data = glob(["testdata/inspect_test/*.golden"]),
     edition = "2024",

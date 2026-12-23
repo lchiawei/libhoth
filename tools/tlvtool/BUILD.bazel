@@ -22,6 +22,7 @@ cc_library(
     name = "tlvtool_bssl",
     srcs = ["src/bssl_wrapper.c"],
     hdrs = ["src/bssl_wrapper.h"],
+    visibility = ["//tools/tlvtool:__pkg__"],
     deps = ["@boringssl//:crypto"],
 )
 
@@ -47,6 +48,7 @@ rust_library(
         "src/imgdesc/builder.rs",
         "src/imgdesc/composer.rs",
         "src/imgdesc/config.rs",
+        "src/imgdesc/e2e_tests.rs",
         "src/imgdesc/mod.rs",
         "src/imgdesc/verifier.rs",
         "src/inspect.rs",
@@ -97,6 +99,7 @@ rust_binary(
 
 rust_test(
     name = "tlvtool_test",
+    size = "small",
     crate = ":tlvtool_lib",
     data = [
         ":bad_align_imgdesc_pb",

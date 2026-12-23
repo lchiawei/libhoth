@@ -45,6 +45,9 @@ pub use verifier::try_extract_imgc_or_imgd_at;
 pub use verifier::verify_imgdesc_bytes;
 
 #[cfg(test)]
+mod e2e_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
@@ -958,6 +961,313 @@ mod tests {
             composer::compute_target_image_len(&unsized_cfg, None).unwrap(),
             0x3_0000
         );
+    }
+
+    #[test]
+    fn test_cli_edge_cases_sign_attach_build_and_autoscan() {
+        use crate::cli::*;
+
+        let base = std::env::var_os("TEST_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp = base.join(format!("tlvtool_cli_edge_cases_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let layout_path = tmp.join("layout.json");
+        let base_path = tmp.join("base.bin");
+        let unsigned_path = tmp.join("desc.unsigned");
+        let ec_priv_path = tmp.join("ec.priv");
+        let sigc_path = tmp.join("detached.sigc");
+        let stamped_path = tmp.join("stamped.bin");
+        let rebuilt_desc_path = tmp.join("rebuilt_desc.bin");
+
+        let json = r#"{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00010000",
+            "flash_size": "0x00020000",
+            "version": {
+                "security_version": 2,
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD",
+                "image_timestamp": 1760000000
+            },
+            "regions": [
+                {
+                    "name": "RO_BOOT",
+                    "offset": "0x00000000",
+                    "size": "0x00010000",
+                    "measurement_group": 1,
+                    "version": 1,
+                    "flags": { "measure": true, "write_protect": true }
+                },
+                {
+                    "name": "IMGDESC",
+                    "offset": "0x00010000",
+                    "size": "0x00010000",
+                    "measurement_group": 0,
+                    "version": 1,
+                    "flags": { "write_protect": true }
+                }
+            ]
+        }"#;
+        std::fs::write(&layout_path, json).unwrap();
+
+        let mut flash = vec![0xFFu8; 0x2_0000];
+        flash[0x0000..0x1_0000].fill(0x55);
+        std::fs::write(&base_path, &flash).unwrap();
+
+        let mut ec_priv = [0u8; 32];
+        ec_priv[31] = 31;
+        std::fs::write(&ec_priv_path, ec_priv).unwrap();
+
+        handle_imgdesc_prepare(ImgDescPrepareArgs {
+            config: layout_path.to_str().unwrap().to_string(),
+            out: Some(unsigned_path.to_str().unwrap().to_string()),
+            image: Some(base_path.to_str().unwrap().to_string()),
+            out_image: Some(stamped_path.to_str().unwrap().to_string()),
+            out_digest: None,
+            mldsa_public_key: None,
+            out_mldsa_mu: None,
+            descriptor_alignment: None,
+            region_alignment: None,
+            write_protect_alignment: None,
+            max_imgd_size: None,
+            allow_non_ascii_names: false,
+        })
+        .unwrap();
+
+        // 1. sign with --out-image and NO --image must fail:
+        let err = handle_imgdesc_sign(ImgDescSignArgs {
+            record: unsigned_path.to_str().unwrap().to_string(),
+            out: None,
+            out_sigc: None,
+            ec_private_key: Some(ec_priv_path.to_str().unwrap().to_string()),
+            mldsa_private_key: None,
+            key_domain: None,
+            image: None,
+            out_image: Some(stamped_path.to_str().unwrap().to_string()),
+            in_place: false,
+            overwrite_descriptor: false,
+            skip_verify: false,
+            descriptor_alignment: None,
+            region_alignment: None,
+            write_protect_alignment: None,
+            max_imgd_size: None,
+            allow_non_ascii_names: false,
+            allow_sub_image_descriptor: false,
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--out-image requires --image"));
+
+        // 2. sign with --out-sigc AND --image (with --in-place) must BOTH write SIGC AND stamp --image:
+        handle_imgdesc_sign(ImgDescSignArgs {
+            record: unsigned_path.to_str().unwrap().to_string(),
+            out: None,
+            out_sigc: Some(sigc_path.to_str().unwrap().to_string()),
+            ec_private_key: Some(ec_priv_path.to_str().unwrap().to_string()),
+            mldsa_private_key: None,
+            key_domain: None,
+            image: Some(stamped_path.to_str().unwrap().to_string()),
+            out_image: None,
+            in_place: true,
+            overwrite_descriptor: false,
+            skip_verify: false,
+            descriptor_alignment: None,
+            region_alignment: None,
+            write_protect_alignment: None,
+            max_imgd_size: None,
+            allow_non_ascii_names: false,
+            allow_sub_image_descriptor: false,
+        })
+        .unwrap();
+        assert!(!std::fs::read(&sigc_path).unwrap().is_empty());
+        let stamped_bytes = std::fs::read(&stamped_path).unwrap();
+        assert!(
+            verify_imgdesc_bytes(&VerifyOptions {
+                file_bytes: &stamped_bytes,
+                image_bytes: None,
+                krr_bytes: None,
+                expected_rotr_fingerprint: None,
+                offset: None,
+                flash_size: None,
+                boot_only: false,
+                validation: ValidationOptions::default(),
+            })
+            .is_ok()
+        );
+
+        // 3. attach with --out-image and NO --image must fail:
+        let attach_err = handle_imgdesc_attach(ImgDescAttachArgs {
+            record: unsigned_path.to_str().unwrap().to_string(),
+            out: None,
+            ec_public_key: None,
+            ec_signature: None,
+            mldsa_public_key: None,
+            mldsa_signature: None,
+            sigc: vec![sigc_path.to_str().unwrap().to_string()],
+            key_domain: None,
+            image: None,
+            out_image: Some(stamped_path.to_str().unwrap().to_string()),
+            in_place: false,
+            overwrite_descriptor: false,
+            skip_verify: false,
+            descriptor_alignment: None,
+            region_alignment: None,
+            write_protect_alignment: None,
+            max_imgd_size: None,
+            allow_non_ascii_names: false,
+            allow_sub_image_descriptor: false,
+        })
+        .unwrap_err();
+        assert!(format!("{attach_err:#}").contains("--out-image requires --image"));
+
+        // 4. build with --image already_stamped.bin -o new_desc.bin must NOT fail with clobber error:
+        handle_imgdesc_build(ImgDescBuildArgs {
+            config: layout_path.to_str().unwrap().to_string(),
+            out: Some(rebuilt_desc_path.to_str().unwrap().to_string()),
+            image: Some(stamped_path.to_str().unwrap().to_string()),
+            out_image: None,
+            out_descriptor: None,
+            overwrite_descriptor: false,
+            skip_verify: false,
+            ec_private_key: Some(ec_priv_path.to_str().unwrap().to_string()),
+            mldsa_private_key: None,
+            ec_public_key: None,
+            ec_signature: None,
+            mldsa_public_key: None,
+            mldsa_signature: None,
+            sigc: vec![],
+            key_domain: None,
+            descriptor_alignment: None,
+            region_alignment: None,
+            write_protect_alignment: None,
+            max_imgd_size: None,
+            allow_non_ascii_names: false,
+        })
+        .unwrap();
+        let rebuilt_desc = std::fs::read(&rebuilt_desc_path).unwrap();
+        assert!(
+            verify_imgdesc_bytes(&VerifyOptions {
+                file_bytes: &rebuilt_desc,
+                image_bytes: Some(&stamped_bytes),
+                krr_bytes: None,
+                expected_rotr_fingerprint: None,
+                offset: None,
+                flash_size: None,
+                boot_only: false,
+                validation: ValidationOptions::default(),
+            })
+            .is_ok()
+        );
+
+        // 5. Auto-scan skips an earlier unsigned IMGD at 0x0000 and finds the signed IMGC at 0x10000:
+        let unsigned_bytes = std::fs::read(&unsigned_path).unwrap();
+        let mut scan_flash = vec![0xFFu8; 0x2_0000];
+        scan_flash[..unsigned_bytes.len()].copy_from_slice(&unsigned_bytes);
+        // Rebuild descriptor matching `scan_flash` (since offset 0..0x10000 is measured RO_BOOT!):
+        let scan_prepared = ImgDescBuilder::from_json_str(json, None)
+            .unwrap()
+            .prepare(Some(&scan_flash), true)
+            .unwrap();
+        let signer = LocalSoftwareSigner::from_key_bytes(
+            crypto_rust_proto::KeyDomain::PayloadProd,
+            Some(&ec_priv),
+            None,
+        )
+        .unwrap();
+        let scan_signed = scan_prepared.sign_with(&signer).unwrap();
+        let mut scan_stamped = scan_prepared.composed_image.unwrap();
+        composer::stamp_descriptor_into_image(
+            &mut scan_stamped,
+            scan_signed.descriptor_offset(),
+            scan_signed.as_bytes(),
+            false,
+        )
+        .unwrap();
+        let scan_report = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &scan_stamped,
+            image_bytes: None,
+            krr_bytes: None,
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::default(),
+        })
+        .unwrap();
+        assert_eq!(scan_report.descriptor_offset, 0x0001_0000);
+        assert!(
+            scan_report
+                .to_string()
+                .contains("Descriptor Offset: 0x00010000"),
+            "{scan_report}"
+        );
+
+        // 6. Auto-scan prefers a signed primary IMGC at 0x10000 over an earlier signed SubImgDescriptor IMGC at 0x0000:
+        let sub_json = r#"{
+            "identifier": "SubImgDescriptor",
+            "descriptor_offset": "0x00000000",
+            "flash_size": "0x00010000",
+            "version": {
+                "security_version": 1,
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD",
+                "image_timestamp": 1760000000
+            },
+            "regions": [
+                {
+                    "name": "SUBDESC",
+                    "offset": "0x00000000",
+                    "size": "0x00010000",
+                    "measurement_group": 0,
+                    "version": 1,
+                    "flags": {}
+                }
+            ]
+        }"#;
+        let sub_prepared = ImgDescBuilder::from_json_str(sub_json, None)
+            .unwrap()
+            .prepare(None, false)
+            .unwrap();
+        let sub_signed = sub_prepared.sign_with(&signer).unwrap();
+
+        let mut prio_flash = vec![0xFFu8; 0x2_0000];
+        prio_flash[..sub_signed.as_bytes().len()].copy_from_slice(sub_signed.as_bytes());
+        let prio_prepared = ImgDescBuilder::from_json_str(json, None)
+            .unwrap()
+            .prepare(Some(&prio_flash), true)
+            .unwrap();
+        let prio_signed = prio_prepared.sign_with(&signer).unwrap();
+        let mut prio_stamped = prio_prepared.composed_image.unwrap();
+        composer::stamp_descriptor_into_image(
+            &mut prio_stamped,
+            prio_signed.descriptor_offset(),
+            prio_signed.as_bytes(),
+            false,
+        )
+        .unwrap();
+        let prio_report = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &prio_stamped,
+            image_bytes: None,
+            krr_bytes: None,
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::default(),
+        })
+        .unwrap();
+        assert_eq!(prio_report.descriptor_offset, 0x0001_0000);
+        assert!(
+            prio_report
+                .to_string()
+                .contains("Descriptor Offset: 0x00010000"),
+            "{prio_report}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

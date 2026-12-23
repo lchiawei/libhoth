@@ -24,16 +24,22 @@ use crate::imgdesc::ImgDescBuilder;
 use crate::imgdesc::LocalSoftwareSigner;
 use crate::imgdesc::SignedImgDescBuilder;
 use crate::imgdesc::SliceRegionHasher;
+use crate::imgdesc::VerifyOptions;
 use crate::imgdesc::build_detached_sigc_proto;
 use crate::imgdesc::builder::MAX_IMGC_SIZE_BYTES;
 use crate::imgdesc::composer::stamp_descriptor_into_image;
 use crate::imgdesc::config::NumberOrHex;
+use crate::imgdesc::export_imgdesc_json_config;
+use crate::imgdesc::scan_flash_for_imgdesc;
+use crate::imgdesc::try_extract_imgc_or_imgd_at;
+use crate::imgdesc::verify_imgdesc_bytes;
 use crate::inspect::inspect_file;
 use crate::signature::HybridSignatureFiles;
 use crate::signature::SignedRecordBuilder;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
+use anyhow::bail;
 use anyhow::ensure;
 use argh::FromArgs;
 use openprot_imgdesc::DescriptorSigner;
@@ -82,6 +88,18 @@ pub struct InspectArgs {
     /// path to the binary record file.
     #[argh(positional)]
     pub file: String,
+
+    /// optional byte offset into the file where the TLV container begins (hex 0x... or decimal).
+    #[argh(option)]
+    pub offset: Option<String>,
+
+    /// scan 4 KiB flash sector boundaries to locate an ImageDescriptor (IMGC / IMGD).
+    #[argh(switch)]
+    pub scan_flash: bool,
+
+    /// output format: "text" (default) or "json" (reconstructable ImageDescriptor JSON config).
+    #[argh(option)]
+    pub format: Option<String>,
 }
 
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
@@ -144,9 +162,37 @@ pub fn handle_build(args: BuildArgs) -> Result<String> {
 }
 
 pub fn handle_inspect(args: InspectArgs) -> Result<String> {
-    let record_bytes =
+    ensure!(
+        !(args.offset.is_some() && args.scan_flash),
+        "--offset and --scan-flash cannot be used together"
+    );
+    let file_bytes =
         std::fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file))?;
-    inspect_file(&record_bytes).with_context(|| format!("Failed to inspect {}", args.file))
+    let target_bytes: &[u8] = if let Some(off_str) = &args.offset {
+        let off = usize::try_from(NumberOrHex::parse_str(off_str).context("Invalid --offset")?)
+            .context("--offset exceeds platform address space")?;
+        let tail = file_bytes
+            .get(off..)
+            .with_context(|| format!("Offset 0x{off:x} exceeds length of {}", args.file))?;
+        try_extract_imgc_or_imgd_at(tail).unwrap_or(tail)
+    } else if args.scan_flash {
+        let (_, found) = scan_flash_for_imgdesc(&file_bytes)?;
+        found
+    } else {
+        &file_bytes
+    };
+
+    match args.format.as_deref().unwrap_or("text") {
+        "text" => {
+            inspect_file(target_bytes).with_context(|| format!("Failed to inspect {}", args.file))
+        }
+        "json" => {
+            let cfg = export_imgdesc_json_config(target_bytes)
+                .with_context(|| format!("Failed to export JSON config from {}", args.file))?;
+            serde_json::to_string_pretty(&cfg).context("Failed to serialize JSON config")
+        }
+        other => bail!("Unsupported --format '{other}'; expected 'text' or 'json'"),
+    }
 }
 
 pub fn handle_sign(args: SignArgs) -> Result<String> {
@@ -209,6 +255,8 @@ pub enum ImgDescCommands {
     Prepare(ImgDescPrepareArgs),
     Sign(ImgDescSignArgs),
     Attach(ImgDescAttachArgs),
+    Build(Box<ImgDescBuildArgs>),
+    Verify(ImgDescVerifyArgs),
 }
 
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
@@ -418,11 +466,157 @@ pub struct ImgDescAttachArgs {
     pub allow_sub_image_descriptor: bool,
 }
 
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand, name = "build")]
+/// Build an ImageDescriptor (IMGD) or signed ImageDescriptorContainer (IMGC) and optionally stamp into a flash image.
+pub struct ImgDescBuildArgs {
+    /// path to the layout configuration file (.json or .pb).
+    #[argh(positional)]
+    pub config: String,
+
+    /// output descriptor file path.
+    #[argh(option, short = 'o')]
+    pub out: Option<String>,
+
+    /// optional base flash image file path.
+    #[argh(option)]
+    pub image: Option<String>,
+
+    /// optional output path for the stamped flash image.
+    #[argh(option)]
+    pub out_image: Option<String>,
+
+    /// optional output path for the standalone descriptor.
+    #[argh(option)]
+    pub out_descriptor: Option<String>,
+
+    /// overwrite non-0xFF bytes in the target descriptor region of the flash image.
+    #[argh(switch)]
+    pub overwrite_descriptor: bool,
+
+    /// skip cryptographic verification and domain checking of attached SIGC containers.
+    #[argh(switch)]
+    pub skip_verify: bool,
+
+    /// optional path to EC (P-256) private key file for local signing.
+    #[argh(option)]
+    pub ec_private_key: Option<String>,
+
+    /// optional path to ML-DSA-44 private seed file for local signing.
+    #[argh(option)]
+    pub mldsa_private_key: Option<String>,
+
+    /// optional path to EC (P-256) public key file for detached attachment (SPKI/SEC1 in DER, PEM, hex, or base64, or raw 64-byte big-endian X || Y).
+    #[argh(option)]
+    pub ec_public_key: Option<String>,
+
+    /// optional path to EC (P-256) signature file for detached attachment (DER or raw 64-byte big-endian r || s).
+    #[argh(option)]
+    pub ec_signature: Option<String>,
+
+    /// optional path to ML-DSA-44 public key file for detached signature attachment (raw, SPKI, PEM, hex, or base64).
+    #[argh(option)]
+    pub mldsa_public_key: Option<String>,
+
+    /// optional path to ML-DSA-44 signature file for detached signature attachment (raw, PEM, hex, or base64).
+    #[argh(option)]
+    pub mldsa_signature: Option<String>,
+
+    /// optional path(s) to detached SignatureContainer (SIGC) binary files.
+    #[argh(option)]
+    pub sigc: Vec<String>,
+
+    /// optional key domain (prod, dev, test, bios_prod, bios_dev, rotr). Defaults to IMGD.VERS.image_domain.
+    #[argh(option)]
+    pub key_domain: Option<String>,
+
+    /// optional primary descriptor offset alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub descriptor_alignment: Option<String>,
+
+    /// optional region offset and size alignment in bytes (default 0x1000 = 4 KiB).
+    #[argh(option)]
+    pub region_alignment: Option<String>,
+
+    /// optional write_protect region alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub write_protect_alignment: Option<String>,
+
+    /// optional maximum IMGD byte size limit (unconstrained by default; e.g. 2048 for Earl Grey).
+    #[argh(option)]
+    pub max_imgd_size: Option<String>,
+
+    /// allow non-ASCII 8-byte values in image_vendor, image_family, and region names.
+    #[argh(switch)]
+    pub allow_non_ascii_names: bool,
+}
+
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand, name = "verify")]
+/// Verify an ImageDescriptorContainer (IMGC) or full flash image structurally, cryptographically, and against region hashes / KRR.
+pub struct ImgDescVerifyArgs {
+    /// path to the signed IMGC file or full flash image binary.
+    #[argh(positional)]
+    pub file: String,
+
+    /// optional path to the flash image file (when <file> is a standalone IMGC).
+    #[argh(option)]
+    pub image: Option<String>,
+
+    /// optional byte offset of the descriptor inside <file> (hex 0x... or decimal).
+    #[argh(option)]
+    pub offset: Option<String>,
+
+    /// optional path to a Key Rotation Record (KRSD / KRSL / KROT) to authorize signing keys or pin digest.
+    /// Note: KRSD requires KeyDomain::ROTR signatures (use --expected-rotr-fingerprint to pin a trusted ROTR key);
+    /// KRSL's hardware KMAC256 seal is NOT verified on host.
+    #[argh(option)]
+    pub krr: Option<String>,
+
+    /// optional expected SHA2-256 hex fingerprint of the ROTR signing key in a KRSD file.
+    #[argh(option)]
+    pub expected_rotr_fingerprint: Option<String>,
+
+    /// optional total flash size in bytes (hex 0x... or decimal) for region bounds checking.
+    #[argh(option)]
+    pub flash_size: Option<String>,
+
+    /// verify only boot-critical measurement groups (!measure_deferred).
+    #[argh(switch)]
+    pub boot_only: bool,
+
+    /// optional primary descriptor offset alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub descriptor_alignment: Option<String>,
+
+    /// optional region offset and size alignment in bytes (default 0x1000 = 4 KiB).
+    #[argh(option)]
+    pub region_alignment: Option<String>,
+
+    /// optional write_protect region alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub write_protect_alignment: Option<String>,
+
+    /// optional maximum IMGD byte size limit (unconstrained by default; e.g. 2048 for Earl Grey).
+    #[argh(option)]
+    pub max_imgd_size: Option<String>,
+
+    /// allow non-ASCII 8-byte values in image_vendor, image_family, and region names.
+    #[argh(switch)]
+    pub allow_non_ascii_names: bool,
+
+    /// allow SubImgDescriptor identifiers in addition to primary ImageDescriptor.
+    #[argh(switch)]
+    pub allow_sub_image_descriptor: bool,
+}
+
 pub fn handle_imgdesc(args: ImgDescArgs) -> Result<String> {
     match args.command {
         ImgDescCommands::Prepare(prep_args) => handle_imgdesc_prepare(prep_args),
         ImgDescCommands::Sign(sign_args) => handle_imgdesc_sign(sign_args),
         ImgDescCommands::Attach(attach_args) => handle_imgdesc_attach(attach_args),
+        ImgDescCommands::Build(build_args) => handle_imgdesc_build(*build_args),
+        ImgDescCommands::Verify(verify_args) => handle_imgdesc_verify(verify_args),
     }
 }
 
@@ -838,6 +1032,180 @@ pub fn handle_imgdesc_attach(args: ImgDescAttachArgs) -> Result<String> {
         }
         None => inspect_file(signed.as_bytes()).context("Failed to inspect signed IMGC"),
     }
+}
+
+pub fn handle_imgdesc_build(args: ImgDescBuildArgs) -> Result<String> {
+    ensure!(
+        !(args.image.is_some()
+            && args.out_descriptor.is_some()
+            && args.out.is_some()
+            && args.out_image.is_none()),
+        "Ambiguous output flags: use --out-image <path> for the stamped flash image and -o / --out-descriptor for the descriptor"
+    );
+    let base_image = match &args.image {
+        Some(p) => Some(std::fs::read(p).with_context(|| format!("Failed to read image {p}"))?),
+        None => None,
+    };
+    let want_image = args.out_image.is_some() || args.image.is_some();
+    let builder = apply_cli_validation_overrides(
+        ImgDescBuilder::from_file(&args.config).context("Failed to load imgdesc config")?,
+        args.descriptor_alignment.as_deref(),
+        args.region_alignment.as_deref(),
+        args.write_protect_alignment.as_deref(),
+        args.max_imgd_size.as_deref(),
+        args.allow_non_ascii_names,
+    )?;
+    let mut prepared = builder
+        .skip_signature_verification(args.skip_verify)
+        .prepare(base_image.as_deref(), want_image)
+        .context("Failed to build ImageDescriptor")?;
+
+    let ec_priv = read_opt_secret_file("EC private key", args.ec_private_key.as_deref())?;
+    let mldsa_priv = read_opt_secret_file("ML-DSA private key", args.mldsa_private_key.as_deref())?;
+    let ec_pub = read_opt_file("EC public key", args.ec_public_key.as_deref())?;
+    let ec_sig = read_opt_file("EC signature", args.ec_signature.as_deref())?;
+    let mldsa_pub = read_opt_file("ML-DSA public key", args.mldsa_public_key.as_deref())?;
+    let mldsa_sig = read_opt_file("ML-DSA signature", args.mldsa_signature.as_deref())?;
+
+    let has_cli_sigs = ec_priv.is_some()
+        || mldsa_priv.is_some()
+        || ec_pub.is_some()
+        || ec_sig.is_some()
+        || mldsa_pub.is_some()
+        || mldsa_sig.is_some()
+        || !args.sigc.is_empty();
+
+    let desc_bytes: Vec<u8> = if has_cli_sigs {
+        let mut sb = match &prepared.prebuilt_signed {
+            Some(pre) => SignedImgDescBuilder::from_bytes(pre.as_bytes())?,
+            None => SignedImgDescBuilder::new(prepared.unsigned.clone()),
+        };
+        let key_domain = match &args.key_domain {
+            Some(d) => parse_key_domain(d)?,
+            None => sb.unsigned().default_key_domain()?,
+        };
+        if ec_priv.is_some() || mldsa_priv.is_some() {
+            let signer = LocalSoftwareSigner::from_key_bytes(
+                key_domain,
+                ec_priv.as_deref(),
+                mldsa_priv.as_deref(),
+            )?;
+            sb = sb.add_signature_with_signer(&signer)?;
+        }
+        if ec_pub.is_some() || ec_sig.is_some() || mldsa_pub.is_some() || mldsa_sig.is_some() {
+            let sigc_proto = build_detached_sigc_proto(
+                key_domain,
+                ec_pub.as_deref(),
+                ec_sig.as_deref(),
+                mldsa_pub.as_deref(),
+                mldsa_sig.as_deref(),
+            )?;
+            sb = sb.add_signature_container(sigc_proto);
+        }
+        for sigc_path in &args.sigc {
+            let sigc_bytes = std::fs::read(sigc_path)
+                .with_context(|| format!("Failed to read detached SIGC {sigc_path}"))?;
+            sb = sb.add_raw_sigc_bytes(&sigc_bytes)?;
+        }
+        let mut build_opts = prepared.config.validation_options();
+        if build_opts.flash_size.is_none()
+            && let Some(img) = &prepared.composed_image
+        {
+            build_opts.flash_size =
+                Some(u32::try_from(img.len()).context("Flash image size exceeds u32::MAX")?);
+        }
+        sb.skip_signature_verification(args.skip_verify)
+            .build_with_options(&build_opts)
+            .map_err(|e| {
+                if !args.skip_verify {
+                    anyhow!("{e:#} (pass --skip-verify to bypass signature verification)")
+                } else {
+                    e
+                }
+            })?
+            .to_bytes()
+    } else if let Some(signed) = &prepared.prebuilt_signed {
+        signed.as_bytes().to_vec()
+    } else {
+        prepared.unsigned.as_bytes().to_vec()
+    };
+
+    if args.out_image.is_some()
+        && let Some(img) = &mut prepared.composed_image
+    {
+        stamp_descriptor_cli(
+            img,
+            prepared.unsigned.descriptor_offset(),
+            &desc_bytes,
+            args.overwrite_descriptor,
+        )?;
+    }
+
+    if let Some(out_desc_path) = &args.out_descriptor {
+        std::fs::write(out_desc_path, &desc_bytes)
+            .with_context(|| format!("Failed to write descriptor to {out_desc_path}"))?;
+    }
+
+    if let Some(out_img_path) = &args.out_image {
+        let img = prepared
+            .composed_image
+            .as_ref()
+            .context("No flash image available to write to --out-image")?;
+        std::fs::write(out_img_path, img)
+            .with_context(|| format!("Failed to write flash image to {out_img_path}"))?;
+    }
+
+    match args.out.as_deref() {
+        Some(path) => {
+            std::fs::write(path, &desc_bytes).with_context(|| format!("Failed to write {path}"))?;
+            Ok(format!(
+                "ImageDescriptor successfully written to {path} ({} bytes)\n  SHA-256(IMGD): {}",
+                desc_bytes.len(),
+                to_hex(prepared.unsigned.imgd_digest())
+            ))
+        }
+        None => inspect_file(&desc_bytes).context("Failed to inspect built ImageDescriptor"),
+    }
+}
+
+pub fn handle_imgdesc_verify(args: ImgDescVerifyArgs) -> Result<String> {
+    let file_bytes =
+        std::fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file))?;
+    let image_bytes = read_opt_file("flash image", args.image.as_deref())?;
+    let krr_bytes = read_opt_file("KRR", args.krr.as_deref())?;
+    let expected_rotr_fingerprint = match &args.expected_rotr_fingerprint {
+        Some(hex) => Some(parse_digest32("Expected ROTR fingerprint", hex)?),
+        None => None,
+    };
+    let offset = match &args.offset {
+        Some(s) => Some(NumberOrHex::parse_str(s).context("Invalid --offset")?),
+        None => None,
+    };
+    let flash_size = match &args.flash_size {
+        Some(s) => Some(NumberOrHex::parse_str(s).context("Invalid --flash-size")?),
+        None => None,
+    };
+
+    let validation = build_validation_options(
+        args.descriptor_alignment.as_deref(),
+        args.region_alignment.as_deref(),
+        args.write_protect_alignment.as_deref(),
+        args.max_imgd_size.as_deref(),
+        args.allow_non_ascii_names,
+        args.allow_sub_image_descriptor,
+    )?;
+
+    let report = verify_imgdesc_bytes(&VerifyOptions {
+        file_bytes: &file_bytes,
+        image_bytes: image_bytes.as_deref(),
+        krr_bytes: krr_bytes.as_deref(),
+        expected_rotr_fingerprint,
+        offset,
+        flash_size,
+        boot_only: args.boot_only,
+        validation,
+    })?;
+    Ok(report.to_string())
 }
 
 #[cfg(test)]

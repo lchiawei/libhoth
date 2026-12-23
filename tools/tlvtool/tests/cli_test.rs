@@ -291,11 +291,11 @@ fn test_build_checks_an_expected_fingerprint() {
 fn write_key_material(prefix: &str) -> [PathBuf; 4] {
     // Valid on-curve P-256 public key: NIST P-256 generator point G (big-endian).
     let ec_public_key = vec![
-        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-        0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-        0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7,
-        0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
-        0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40,
+        0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98,
+        0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c,
+        0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
+        0x37, 0xbf, 0x51, 0xf5,
     ];
 
     [
@@ -415,4 +415,498 @@ fn test_sign_rejects_an_unexpected_signing_authority() {
         &["--expected-otp-fingerprint", &"11".repeat(32)],
     );
     assert!(stderr.contains("OTP fingerprint mismatch"), "{stderr}");
+}
+
+const IMGDESC_LAYOUT_JSON: &str = r#"{
+    "identifier": "ImageDescriptor",
+    "descriptor_offset": "0x00010000",
+    "flash_size": "0x00030000",
+    "version": {
+        "security_version": 5,
+        "image_vendor": "GOOGLE",
+        "image_family": "TESTFAM",
+        "image_domain": "PROD",
+        "image_timestamp": 1760000000,
+        "image_version": "testimg-1.2.3"
+    },
+    "regions": [
+        {
+            "name": "RO_BOOT",
+            "offset": "0x00000000",
+            "size": "0x00010000",
+            "measurement_group": 1,
+            "version": 1,
+            "flags": { "measure": true, "write_protect": true }
+        },
+        {
+            "name": "IMGDESC",
+            "offset": "0x00010000",
+            "size": "0x00010000",
+            "measurement_group": 0,
+            "version": 1,
+            "flags": { "write_protect": true }
+        },
+        {
+            "name": "APP_TXT",
+            "offset": "0x00020000",
+            "size": "0x00010000",
+            "measurement_group": 2,
+            "version": 1,
+            "flags": { "measure": true, "measure_deferred": true, "write_protect": true }
+        }
+    ]
+}"#;
+
+#[test]
+fn test_imgdesc_prepare_sign_attach_verify_and_inspect_roundtrip() {
+    let tmp = PathBuf::from(std::env::var(TEST_TEMPDIR).expect("TEST_TMPDIR is not set"));
+    let layout_path = tmp.join("imgdesc_layout.json");
+    let base_img_path = tmp.join("base_flash.bin");
+    let prep_img_path = tmp.join("prep_flash.bin");
+    let unsigned_path = tmp.join("imgd.unsigned");
+    let digest_path = tmp.join("imgd.sha256");
+    let ec_priv_path = tmp.join("ec_priv.bin");
+    let mldsa_seed_path = tmp.join("mldsa_seed.bin");
+    let sigc_path = tmp.join("detached.sigc");
+    let signed_path = tmp.join("imgc.signed");
+    let stamped_img_path = tmp.join("stamped_flash.bin");
+    let exported_json_path = tmp.join("exported_layout.json");
+    let rebuilt_signed_path = tmp.join("rebuilt_imgc.signed");
+
+    std::fs::write(&layout_path, IMGDESC_LAYOUT_JSON).unwrap();
+    let mut flash = vec![0xFFu8; 0x3_0000];
+    flash[0x0000..0x1_0000].fill(0x41);
+    flash[0x2_0000..0x3_0000].fill(0x42);
+    std::fs::write(&base_img_path, &flash).unwrap();
+
+    let mut ec_priv = [0u8; 32];
+    ec_priv[31] = 7;
+    std::fs::write(&ec_priv_path, ec_priv).unwrap();
+    std::fs::write(&mldsa_seed_path, [0x55u8; 32]).unwrap();
+
+    // 1. Prepare unsigned IMGD, composed image, and 32-byte SHA-256(IMGD) digest
+    let prep_msg = run(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "--image",
+        base_img_path.to_str().unwrap(),
+        "--out-image",
+        prep_img_path.to_str().unwrap(),
+        "--out-digest",
+        digest_path.to_str().unwrap(),
+        "-o",
+        unsigned_path.to_str().unwrap(),
+    ]);
+    assert!(
+        prep_msg.contains("Unsigned ImageDescriptor (IMGD) written"),
+        "{prep_msg}"
+    );
+    assert_eq!(std::fs::read(&digest_path).unwrap().len(), 32);
+
+    // 2. Sign to produce a detached SIGC
+    let sign_msg = run(&[
+        "imgdesc",
+        "sign",
+        unsigned_path.to_str().unwrap(),
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+        "--mldsa-private-key",
+        mldsa_seed_path.to_str().unwrap(),
+        "--out-sigc",
+        sigc_path.to_str().unwrap(),
+    ]);
+    assert!(
+        sign_msg.contains("Detached SignatureContainer (SIGC) written"),
+        "{sign_msg}"
+    );
+
+    // 3. Attach the detached SIGC and stamp into the prepared flash image
+    let attach_msg = run(&[
+        "imgdesc",
+        "attach",
+        unsigned_path.to_str().unwrap(),
+        "--sigc",
+        sigc_path.to_str().unwrap(),
+        "--image",
+        prep_img_path.to_str().unwrap(),
+        "--out-image",
+        stamped_img_path.to_str().unwrap(),
+        "-o",
+        signed_path.to_str().unwrap(),
+    ]);
+    assert!(
+        attach_msg.contains("Signed ImageDescriptorContainer (IMGC) written"),
+        "{attach_msg}"
+    );
+
+    // 4. Verify the stamped flash image directly (auto-scans for IMGC and hashes all regions)
+    let verify_msg = run(&["imgdesc", "verify", stamped_img_path.to_str().unwrap()]);
+    assert!(
+        verify_msg.contains("ImageDescriptor verification PASSED"),
+        "{verify_msg}"
+    );
+    assert!(
+        verify_msg.contains("2 group(s) hashed and verified (All)"),
+        "{verify_msg}"
+    );
+
+    // 5. Verify with --boot-only
+    let boot_verify_msg = run(&[
+        "imgdesc",
+        "verify",
+        stamped_img_path.to_str().unwrap(),
+        "--boot-only",
+    ]);
+    assert!(
+        boot_verify_msg.contains("BootImmediateOnly"),
+        "{boot_verify_msg}"
+    );
+
+    // 6. Inspect the stamped flash image with --scan-flash and --format json, then rebuild key-free
+    let exported_json = run(&[
+        "inspect",
+        stamped_img_path.to_str().unwrap(),
+        "--scan-flash",
+        "--format",
+        "json",
+    ]);
+    std::fs::write(&exported_json_path, &exported_json).unwrap();
+
+    run(&[
+        "imgdesc",
+        "build",
+        exported_json_path.to_str().unwrap(),
+        "-o",
+        rebuilt_signed_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        std::fs::read(&rebuilt_signed_path).unwrap(),
+        std::fs::read(&signed_path).unwrap()
+    );
+}
+
+#[test]
+fn test_imgdesc_verify_rejects_corrupted_flash() {
+    let tmp = PathBuf::from(std::env::var(TEST_TEMPDIR).expect("TEST_TMPDIR is not set"));
+    let layout_path = tmp.join("corrupt_layout.json");
+    let base_img_path = tmp.join("corrupt_base.bin");
+    let stamped_img_path = tmp.join("corrupt_stamped.bin");
+    let ec_priv_path = tmp.join("corrupt_ec_priv.bin");
+
+    std::fs::write(&layout_path, IMGDESC_LAYOUT_JSON).unwrap();
+    let mut flash = vec![0xFFu8; 0x3_0000];
+    flash[0x0000..0x1_0000].fill(0x41);
+    flash[0x2_0000..0x3_0000].fill(0x42);
+    std::fs::write(&base_img_path, &flash).unwrap();
+
+    let mut ec_priv = [0u8; 32];
+    ec_priv[31] = 9;
+    std::fs::write(&ec_priv_path, ec_priv).unwrap();
+
+    run(&[
+        "imgdesc",
+        "build",
+        layout_path.to_str().unwrap(),
+        "--image",
+        base_img_path.to_str().unwrap(),
+        "--out-image",
+        stamped_img_path.to_str().unwrap(),
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+    ]);
+
+    // Corrupt a byte in APP_TXT (group 2, non-immediate):
+    let mut img = std::fs::read(&stamped_img_path).unwrap();
+    img[0x2_0000] ^= 0xFF;
+    std::fs::write(&stamped_img_path, &img).unwrap();
+
+    // --boot-only should STILL pass because group 1 (IMMED) is intact!
+    let boot_msg = run(&[
+        "imgdesc",
+        "verify",
+        stamped_img_path.to_str().unwrap(),
+        "--boot-only",
+    ]);
+    assert!(
+        boot_msg.contains("ImageDescriptor verification PASSED"),
+        "{boot_msg}"
+    );
+
+    // Full verify must fail with RegionHashMismatch:
+    let stderr = run_failing(&["imgdesc", "verify", stamped_img_path.to_str().unwrap()]);
+    assert!(stderr.contains("RegionHashMismatch"), "{stderr}");
+}
+
+#[test]
+fn test_imgdesc_cli_adjustable_alignment_non_ascii_and_large_imgd() {
+    let tmp = PathBuf::from(std::env::var(TEST_TEMPDIR).expect("TEST_TMPDIR is not set"));
+    let layout_path = tmp.join("relaxed_layout.json");
+    let unsigned_path = tmp.join("relaxed.unsigned");
+    let signed_path = tmp.join("relaxed.signed");
+    let ec_priv_path = tmp.join("relaxed_ec_priv.bin");
+
+    let mldsa_hex = "55".repeat(1312);
+    let relaxed_json = format!(
+        r#"{{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00002000",
+            "flash_size": "0x00006000",
+            "version": {{
+                "security_version": 1,
+                "image_vendor": "hex:80ff010203040506",
+                "image_family": "日本",
+                "image_domain": "PROD",
+                "image_timestamp": 1760000000
+            }},
+            "regions": [
+                {{
+                    "name": "IMGDESC",
+                    "offset": "0x00002000",
+                    "size": "0x00004000",
+                    "measurement_group": 0,
+                    "version": 1,
+                    "flags": {{ "write_protect": true }}
+                }}
+            ],
+            "public_keys": [
+                {{ "key_domain": "prod", "algorithm": "ML44", "mldsa": "{mldsa_hex}" }},
+                {{ "key_domain": "prod", "algorithm": "ML44", "mldsa": "{mldsa_hex}" }}
+            ]
+        }}"#
+    );
+    std::fs::write(&layout_path, relaxed_json).unwrap();
+
+    let mut ec_priv = [0u8; 32];
+    ec_priv[31] = 13;
+    std::fs::write(&ec_priv_path, ec_priv).unwrap();
+
+    // Default prepare must reject non-64K alignment and non-ASCII names:
+    let _ = run_failing(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "-o",
+        unsigned_path.to_str().unwrap(),
+    ]);
+
+    // Prepare with relaxed alignment and non-ASCII names succeeds even though IMGD > 2 KiB:
+    run(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+        "-o",
+        unsigned_path.to_str().unwrap(),
+    ]);
+    assert!(std::fs::read(&unsigned_path).unwrap().len() > 2048);
+
+    // Passing --max-imgd-size 2048 must reject the > 2 KiB IMGD:
+    let _ = run_failing(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+        "--max-imgd-size",
+        "2048",
+    ]);
+
+    // Sign requires matching alignment/ASCII flags when policy is non-default:
+    let _ = run_failing(&[
+        "imgdesc",
+        "sign",
+        unsigned_path.to_str().unwrap(),
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+        "-o",
+        signed_path.to_str().unwrap(),
+    ]);
+
+    // Sign with matching alignment/ASCII flags and verify with matching flags:
+    run(&[
+        "imgdesc",
+        "sign",
+        unsigned_path.to_str().unwrap(),
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+        "-o",
+        signed_path.to_str().unwrap(),
+    ]);
+
+    // Default verify rejects relaxed alignment / non-ASCII names:
+    let _ = run_failing(&["imgdesc", "verify", signed_path.to_str().unwrap()]);
+
+    // Verify with matching flags passes:
+    let ver_msg = run(&[
+        "imgdesc",
+        "verify",
+        signed_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+    ]);
+    assert!(
+        ver_msg.contains("ImageDescriptor verification PASSED"),
+        "{ver_msg}"
+    );
+
+    // Non-power-of-two or < 4 byte alignments are rejected across prepare, build, verify, and JSON:
+    for (flag, bad_val) in [
+        ("--descriptor-alignment", "12"),
+        ("--region-alignment", "0x3000"),
+        ("--write-protect-alignment", "0"),
+        ("--write-protect-alignment", "2"),
+    ] {
+        for subcmd in ["prepare", "build"] {
+            let _ = run_failing(&[
+                "imgdesc",
+                subcmd,
+                layout_path.to_str().unwrap(),
+                flag,
+                bad_val,
+            ]);
+        }
+        let _ = run_failing(&[
+            "imgdesc",
+            "verify",
+            signed_path.to_str().unwrap(),
+            flag,
+            bad_val,
+        ]);
+    }
+
+    let bad_json_path = layout_path.parent().unwrap().join("bad_align.json");
+    std::fs::write(
+        &bad_json_path,
+        r#"{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00003000",
+            "descriptor_alignment": "0x00003000",
+            "region_alignment": "0x00003000",
+            "write_protect_alignment": "0x00003000",
+            "version": { "image_vendor": "GOOGLE", "image_family": "TESTFAM", "image_domain": "PROD" },
+            "regions": [
+                { "name": "IMGDESC", "offset": "0x00003000", "size": "0x00003000", "flags": {} }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let _ = run_failing(&["imgdesc", "prepare", bad_json_path.to_str().unwrap()]);
+}
+
+#[test]
+fn test_inspect_rejects_offset_and_scan_flash_together() {
+    let path = write_words(
+        "inspect_both.bin",
+        &[u32::from_le_bytes(*b"TEST"), 2, 0x1234_5678, 0x9abc_def0],
+    );
+    let stderr = run_failing(&[
+        "inspect",
+        path.to_str().unwrap(),
+        "--offset",
+        "0",
+        "--scan-flash",
+    ]);
+    assert!(
+        stderr.contains("--offset and --scan-flash cannot be used together"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn test_imgdesc_cli_refuses_implicit_in_place_overwrite() {
+    let tmp = PathBuf::from(std::env::var(TEST_TEMPDIR).expect("TEST_TMPDIR is not set"));
+    let layout_path = tmp.join("inplace_layout.json");
+    let base_img_path = tmp.join("inplace_base.bin");
+    let prep_img_path = tmp.join("inplace_prep.bin");
+    let unsigned_path = tmp.join("inplace.unsigned");
+    let ec_priv_path = tmp.join("inplace_ec.priv");
+    let sigc_path = tmp.join("inplace.sigc");
+
+    std::fs::write(&layout_path, IMGDESC_LAYOUT_JSON).unwrap();
+    let mut flash = vec![0xFFu8; 0x3_0000];
+    flash[0x0000..0x1_0000].fill(0x41);
+    flash[0x2_0000..0x3_0000].fill(0x42);
+    std::fs::write(&base_img_path, &flash).unwrap();
+    let mut ec_priv = [0u8; 32];
+    ec_priv[31] = 19;
+    std::fs::write(&ec_priv_path, ec_priv).unwrap();
+
+    run(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "--image",
+        base_img_path.to_str().unwrap(),
+        "--out-image",
+        prep_img_path.to_str().unwrap(),
+        "-o",
+        unsigned_path.to_str().unwrap(),
+    ]);
+    let orig_prep = std::fs::read(&prep_img_path).unwrap();
+
+    // `sign --image` without `--out-image` or `--in-place` fails and leaves image untouched.
+    let sign_err = run_failing(&[
+        "imgdesc",
+        "sign",
+        unsigned_path.to_str().unwrap(),
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+        "--image",
+        prep_img_path.to_str().unwrap(),
+    ]);
+    assert!(sign_err.contains("--in-place"), "{sign_err}");
+    assert_eq!(std::fs::read(&prep_img_path).unwrap(), orig_prep);
+
+    run(&[
+        "imgdesc",
+        "sign",
+        unsigned_path.to_str().unwrap(),
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+        "--out-sigc",
+        sigc_path.to_str().unwrap(),
+    ]);
+
+    // `attach --image` without `--out-image` or `--in-place` fails and leaves image untouched.
+    let attach_err = run_failing(&[
+        "imgdesc",
+        "attach",
+        unsigned_path.to_str().unwrap(),
+        "--sigc",
+        sigc_path.to_str().unwrap(),
+        "--image",
+        prep_img_path.to_str().unwrap(),
+    ]);
+    assert!(attach_err.contains("--in-place"), "{attach_err}");
+    assert_eq!(std::fs::read(&prep_img_path).unwrap(), orig_prep);
+
+    // Passing `--in-place` explicitly updates the image and passes verify.
+    run(&[
+        "imgdesc",
+        "attach",
+        unsigned_path.to_str().unwrap(),
+        "--sigc",
+        sigc_path.to_str().unwrap(),
+        "--image",
+        prep_img_path.to_str().unwrap(),
+        "--in-place",
+    ]);
+    let verify_msg = run(&["imgdesc", "verify", prep_img_path.to_str().unwrap()]);
+    assert!(verify_msg.contains("PASSED"), "{verify_msg}");
 }
