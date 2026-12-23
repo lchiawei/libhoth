@@ -46,3 +46,85 @@ rust_test(
         "//shared/openprot/proto:identity_tlv",
     ],
 )
+
+rust_library(
+    name = "imgdesc_opt",
+    testonly = True,
+    srcs = [
+        "lib.rs",
+        "streaming.rs",
+        "validator.rs",
+    ],
+    edition = "2024",
+    rustc_flags = [
+        "-Copt-level=2",
+        "-Cdebug-assertions=off",
+        "-Coverflow-checks=off",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//shared/crypto:sha256_sw",
+        "//shared/fingerprints",
+        "//shared/openprot/proto:crypto_tlv",
+        "//shared/openprot/proto:imgdesc_tlv",
+        "//shared/openprot/proto:key_rotation_tlv",
+        "//shared/tlv",
+        "//third_party:zerocopy",
+    ],
+)
+
+rust_library(
+    name = "imgdesc_no_panic_probe",
+    testonly = True,
+    srcs = ["no_panic_probe.rs"],
+    edition = "2024",
+    rustc_flags = [
+        "-Copt-level=2",
+        "-Cdebug-assertions=off",
+        "-Coverflow-checks=off",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":imgdesc_opt",
+        "//shared/openprot/proto:crypto_tlv",
+        "//shared/openprot/proto:imgdesc_tlv",
+        "//shared/openprot/proto:key_rotation_tlv",
+        "//shared/tlv",
+    ],
+)
+
+# Materialize the rlibs built in the optimized `exec` configuration so the
+# `no_panic` symbol check verifies release codegen (including transitive deps
+# like `zerocopy` and `shared/tlv`) even when tests run under default fastbuild.
+genrule(
+    name = "imgdesc_opt_rlib",
+    testonly = True,
+    outs = ["imgdesc_opt.rlib"],
+    cmd = "cp $(location :imgdesc_opt) $@",
+    tools = [":imgdesc_opt"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "imgdesc_no_panic_probe_rlib",
+    testonly = True,
+    outs = ["imgdesc_no_panic_probe.rlib"],
+    cmd = "cp $(location :imgdesc_no_panic_probe) $@",
+    tools = [":imgdesc_no_panic_probe"],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "imgdesc_no_panic_test",
+    size = "small",
+    srcs = ["no_panic_test.rs"],
+    data = [
+        ":imgdesc_no_panic_probe_rlib",
+        ":imgdesc_opt_rlib",
+    ],
+    edition = "2024",
+    env = {
+        "IMGDESC_OPT_RLIB": "$(rootpath :imgdesc_opt_rlib)",
+        "IMGDESC_PROBE_RLIB": "$(rootpath :imgdesc_no_panic_probe_rlib)",
+    },
+)
