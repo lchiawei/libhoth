@@ -1,0 +1,379 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `ImageDescriptor` 2.0 (`IMGC` / `IMGD`) validation, verification,
+//! region measurement, and signing traits for `#![no_std]` firmware and host tooling.
+
+#![no_std]
+
+pub mod validator;
+
+use crypto_tlv::KeyDomain;
+
+pub use validator::MAX_UNKNOWN_CHILDREN;
+pub use validator::cast_exact_leaf;
+pub use validator::check_header_allow_padding;
+pub use validator::check_header_no_padding;
+pub use validator::extract_ascii_name;
+pub use validator::for_each_child_exact;
+pub use validator::parse_single_root;
+
+/// Earl Grey target firmware `IMGD` buffer budget (`2 KiB`, or `512` 32-bit words).
+///
+/// Enforced today because Earl Grey firmware keeps the full `IMGD` in internal RAM inside the
+/// `6 KiB` firmware validation scratch buffer (split into `512` words for `IMGD` plus `1,024`
+/// words for the `SIGC`/`KROT` work tail) against SPI flash TOCTOU and passes a contiguous
+/// `&[u8]` slice to `ImgDescCrypto`; an incremental `SHAKE256` `mu` API can lift this `2 KiB`
+/// ceiling in the future without extra SRAM.
+///
+/// Generic `ValidationOptions::default()` leaves `max_imgd_bytes` unconstrained (`None`),
+/// whereas `ValidationOptions::earlgrey()` enforces this `2 KiB` ceiling.
+pub const MAX_FIRMWARE_IMGD_SIZE_BYTES: usize = 2048;
+
+/// Default flash region alignment (`4 KiB` SPI erase sector granularity).
+pub const REGION_ALIGNMENT: u32 = 4096;
+
+/// Default primary descriptor and `write_protect` alignment (`64 KiB` SPI NOR lockdown sector).
+pub const DEFAULT_LOCKDOWN_ALIGNMENT: u32 = 0x1_0000;
+
+/// Configurable structural and layout validation constraints for `IMGD` and `IMGC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationOptions {
+    /// Expected flash byte offset of `IMGC` or `IMGD` (if known by the caller).
+    pub expected_descriptor_offset: Option<u32>,
+    /// Optional total flash capacity in bytes to bound-check `REGN.offset + REGN.size`.
+    pub flash_size: Option<u32>,
+    /// Optional maximum `IMGD` container size in bytes (`None` allows any valid TLV size).
+    pub max_imgd_bytes: Option<usize>,
+    /// Required byte alignment for primary `"ImageDescriptor\0"` `descriptor_offset`
+    /// (`"SubImgDescriptor"` always requires 4-byte TLV word alignment).
+    pub descriptor_alignment: u32,
+    /// Required byte alignment for every `REGN.offset` and `REGN.size`.
+    pub region_alignment: u32,
+    /// Required byte alignment for `REGN.offset` and `REGN.size` when `write_protect = true`.
+    pub write_protect_alignment: u32,
+    /// Enforce 1..=8 graphic ASCII (`0x21..=0x7e`) + NUL padding on `image_vendor`,
+    /// `image_family`, and `REGN.name`.
+    pub require_ascii_names: bool,
+    /// Allow subordinate `"SubImgDescriptor"` identifiers in addition to primary
+    /// `"ImageDescriptor\0"`. Defaults to `false` in [`Self::new`] and [`Self::earlgrey`] so
+    /// top-level boot validation rejects subordinate descriptors.
+    pub allow_sub_image_descriptor: bool,
+}
+
+impl ValidationOptions {
+    /// Returns the standard policy (`64 KiB` primary descriptor & `write_protect` alignment,
+    /// `4 KiB` region alignment, `ASCII(Z)` names, unconstrained `IMGD` size, and primary-only
+    /// descriptor identifiers).
+    pub const fn new() -> Self {
+        Self {
+            expected_descriptor_offset: None,
+            flash_size: None,
+            max_imgd_bytes: None,
+            descriptor_alignment: DEFAULT_LOCKDOWN_ALIGNMENT,
+            region_alignment: REGION_ALIGNMENT,
+            write_protect_alignment: DEFAULT_LOCKDOWN_ALIGNMENT,
+            require_ascii_names: true,
+            allow_sub_image_descriptor: false,
+        }
+    }
+
+    /// Returns the minimal wire-framing policy (`4`-byte alignment, unconstrained `IMGD` size,
+    /// arbitrary 8-byte vendor/family/region identifiers, and subordinate descriptors allowed).
+    pub const fn permissive() -> Self {
+        Self {
+            expected_descriptor_offset: None,
+            flash_size: None,
+            max_imgd_bytes: None,
+            descriptor_alignment: 4,
+            region_alignment: 4,
+            write_protect_alignment: 4,
+            require_ascii_names: false,
+            allow_sub_image_descriptor: true,
+        }
+    }
+
+    /// Returns the Earl Grey target firmware policy (`64 KiB` lockdown alignment, `4 KiB`
+    /// region alignment, `ASCII(Z)` names, `max_imgd_bytes = Some(2048)`, and primary-only
+    /// descriptor identifiers).
+    pub const fn earlgrey() -> Self {
+        Self {
+            expected_descriptor_offset: None,
+            flash_size: None,
+            max_imgd_bytes: Some(MAX_FIRMWARE_IMGD_SIZE_BYTES),
+            descriptor_alignment: DEFAULT_LOCKDOWN_ALIGNMENT,
+            region_alignment: REGION_ALIGNMENT,
+            write_protect_alignment: DEFAULT_LOCKDOWN_ALIGNMENT,
+            require_ascii_names: true,
+            allow_sub_image_descriptor: false,
+        }
+    }
+
+    /// Sets `expected_descriptor_offset` and `flash_size` on `self`.
+    pub const fn with_offsets(
+        mut self,
+        expected_descriptor_offset: Option<u32>,
+        flash_size: Option<u32>,
+    ) -> Self {
+        self.expected_descriptor_offset = expected_descriptor_offset;
+        self.flash_size = flash_size;
+        self
+    }
+
+    /// Returns the standard policy bound to a known descriptor flash offset and total flash size.
+    pub const fn for_flash(offset: u32, flash_size: u32) -> Self {
+        Self::new().with_offsets(Some(offset), Some(flash_size))
+    }
+
+    /// Returns the Earl Grey target firmware policy bound to a known descriptor flash offset
+    /// and total flash size.
+    pub const fn earlgrey_for_flash(offset: u32, flash_size: u32) -> Self {
+        Self::earlgrey().with_offsets(Some(offset), Some(flash_size))
+    }
+
+    /// Returns `true` when `align` is a power-of-two byte boundary of at least `4` bytes.
+    pub const fn is_valid_alignment(align: u32) -> bool {
+        align >= 4 && align.is_power_of_two()
+    }
+
+    /// Returns `true` when all three configured alignments are powers of two `>= 4` bytes.
+    pub const fn has_valid_alignments(&self) -> bool {
+        Self::is_valid_alignment(self.descriptor_alignment)
+            && Self::is_valid_alignment(self.region_alignment)
+            && Self::is_valid_alignment(self.write_protect_alignment)
+    }
+}
+
+impl Default for ValidationOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Structured validation and verification errors for `ImageDescriptor` 2.0.
+///
+/// Kept to `<= 8` bytes on all targets (including 32-bit RISC-V) so `Result<_, ValidationError>`
+/// returns in registers without stack spills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationError {
+    MalformedTlvStream,
+    NonZeroReservedOrFlags,
+    NonZeroPaddingBytes,
+    OutOfOrderOrInterleavedSubTlv,
+    MissingImageDescriptor,
+    DuplicateImageDescriptor,
+    MissingSignatureContainer,
+    InvalidIdentifier,
+    DescriptorOffsetMismatch { actual: u32 },
+    MissingVersion,
+    DuplicateVersion,
+    InvalidAsciiString,
+    InvalidImageDomain,
+    MissingRegions,
+    UnalignedRegion { index: u16 },
+    RegionOutOfBounds { index: u16 },
+    RegionOverlap { index_a: u16, index_b: u16 },
+    DescriptorRegionMissingOrInvalid,
+    DeferredWithoutMeasure { index: u16 },
+    PersistentRegionCannotBeMeasured { index: u16 },
+    UnmeasuredRegionHasNonZeroGroup { index: u16 },
+    InconsistentDeferredFlagInGroup { group: u32 },
+    MeasurementGroupMismatch { group: u32 },
+    DuplicateMeasurementGroup { group: u32 },
+    MissingMeasurementDigest { group: u32 },
+    InvalidEmbeddedPublicKey,
+    MalformedSignatureContainer,
+    UnsupportedCryptoAlgorithm,
+    UntrustedOrRevokedKey { key_domain: KeyDomain },
+    KeyDomainMismatch,
+    VendorOrFamilyMismatch,
+    InvalidSignature,
+    InvalidEcdsaSignature,
+    InvalidMldsaSignature,
+    CryptoBackendError(u32),
+    NoValidSignatureFound,
+    RegionHashMismatch { group: u32 },
+    TooManyRegionsInGroup { group: u32 },
+    DescriptorTooLarge,
+    WorkBufferTooSmall,
+    InvalidValidationOptions,
+    TooManySignatures,
+    FlashReadError,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ValidationError>() <= 8);
+};
+
+#[cfg(any(feature = "display", not(target_os = "none")))]
+impl core::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MalformedTlvStream => f.write_str("malformed TLV stream"),
+            Self::NonZeroReservedOrFlags => f.write_str("non-zero reserved or flag bits"),
+            Self::NonZeroPaddingBytes => f.write_str("non-zero TLV padding bytes"),
+            Self::OutOfOrderOrInterleavedSubTlv => {
+                f.write_str("out-of-order or interleaved sub-TLV")
+            }
+            Self::MissingImageDescriptor => f.write_str("missing ImageDescriptor"),
+            Self::DuplicateImageDescriptor => f.write_str("duplicate ImageDescriptor"),
+            Self::MissingSignatureContainer => f.write_str("missing SignatureContainer"),
+            Self::InvalidIdentifier => f.write_str("invalid descriptor identifier"),
+            Self::DescriptorOffsetMismatch { actual } => {
+                write!(f, "descriptor offset mismatch (actual=0x{actual:x})")
+            }
+            Self::MissingVersion => f.write_str("missing PayloadVersion"),
+            Self::DuplicateVersion => f.write_str("duplicate PayloadVersion"),
+            Self::InvalidAsciiString => f.write_str("invalid ASCII string"),
+            Self::InvalidImageDomain => f.write_str("invalid image domain"),
+            Self::MissingRegions => f.write_str("missing regions"),
+            Self::UnalignedRegion { index } => write!(f, "unaligned region at index {index}"),
+            Self::RegionOutOfBounds { index } => {
+                write!(f, "region out of bounds at index {index}")
+            }
+            Self::RegionOverlap { index_a, index_b } => {
+                write!(f, "overlapping regions at indices {index_a} and {index_b}")
+            }
+            Self::DescriptorRegionMissingOrInvalid => {
+                f.write_str("descriptor region missing or invalid")
+            }
+            Self::DeferredWithoutMeasure { index } => {
+                write!(f, "measure_deferred set without measure at index {index}")
+            }
+            Self::PersistentRegionCannotBeMeasured { index } => {
+                write!(f, "persistent region cannot be measured at index {index}")
+            }
+            Self::UnmeasuredRegionHasNonZeroGroup { index } => write!(
+                f,
+                "unmeasured region has non-zero measurement group at index {index}"
+            ),
+            Self::InconsistentDeferredFlagInGroup { group } => write!(
+                f,
+                "inconsistent measure_deferred flag in measurement group {group}"
+            ),
+            Self::MeasurementGroupMismatch { group } => {
+                write!(f, "measurement group {group} mismatch")
+            }
+            Self::DuplicateMeasurementGroup { group } => {
+                write!(f, "duplicate measurement group {group}")
+            }
+            Self::MissingMeasurementDigest { group } => {
+                write!(f, "missing measurement digest for group {group}")
+            }
+            Self::InvalidEmbeddedPublicKey => f.write_str("invalid embedded public key"),
+            Self::MalformedSignatureContainer => f.write_str("malformed SignatureContainer"),
+            Self::UnsupportedCryptoAlgorithm => f.write_str("unsupported cryptographic algorithm"),
+            Self::UntrustedOrRevokedKey { key_domain } => {
+                write!(f, "untrusted or revoked key (domain=0x{:x})", key_domain.0)
+            }
+            Self::KeyDomainMismatch => f.write_str("key domain mismatch"),
+            Self::VendorOrFamilyMismatch => f.write_str("vendor or family mismatch"),
+            Self::InvalidSignature => f.write_str("invalid signature"),
+            Self::InvalidEcdsaSignature => f.write_str("invalid ECDSA signature"),
+            Self::InvalidMldsaSignature => f.write_str("invalid ML-DSA signature"),
+            Self::CryptoBackendError(code) => write!(f, "crypto backend error ({code})"),
+            Self::NoValidSignatureFound => f.write_str("no valid signature found"),
+            Self::RegionHashMismatch { group } => {
+                write!(f, "region hash mismatch for group {group}")
+            }
+            Self::TooManyRegionsInGroup { group } => {
+                write!(f, "too many regions in measurement group {group}")
+            }
+            Self::DescriptorTooLarge => f.write_str("descriptor too large"),
+            Self::WorkBufferTooSmall => f.write_str("work buffer too small"),
+            Self::InvalidValidationOptions => f.write_str("invalid validation options"),
+            Self::TooManySignatures => f.write_str("too many signatures"),
+            Self::FlashReadError => f.write_str("flash read error"),
+        }
+    }
+}
+
+#[cfg(any(feature = "display", not(target_os = "none")))]
+impl core::error::Error for ValidationError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use imgdesc_tlv::Region;
+    use openprot_tlv::TlvAny;
+    use openprot_tlv::TlvData;
+    use openprot_tlv::TlvObject;
+    use zerocopy::IntoBytes;
+
+    #[test]
+    fn test_tlv_framing_and_truncation_attacks() {
+        // 1. Truncated header (< 2 words):
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC")].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 2. Zero-length TLV (word_len == 0):
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC"), 0].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 3. Buffer overflow jump (word_len exceeds buffer):
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC"), 10, 0].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 3b. Unparsed trailing words after root container:
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC"), 1, 0, 0xDEAD_BEEF].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 4. Non-zero reserved byte or invalid flags:
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"UNKN"), 0x0001_0001, 0].as_bytes()).err(),
+            Some(ValidationError::NonZeroReservedOrFlags)
+        );
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"UNKN"), 0x0400_0001, 0].as_bytes()).err(),
+            Some(ValidationError::NonZeroReservedOrFlags)
+        );
+        // 5. Known fixed leaf (REGN) with wrong word_len (9 instead of 7):
+        let bad_regn_words = [Region::TAG, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let bad_regn_any = TlvData::overlay(&bad_regn_words)
+            .iter::<TlvAny>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            cast_exact_leaf::<Region>(&bad_regn_any).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+    }
+
+    #[test]
+    fn test_ascii_string_and_null_terminator_bounds() {
+        // Completely filled 8-byte string without zero-padding is valid and bounded to 8 bytes:
+        assert_eq!(extract_ascii_name(b"BOOTLOAD").unwrap(), "BOOTLOAD");
+        // Properly zero-padded string:
+        assert_eq!(extract_ascii_name(b"BIOS\0\0\0\0").unwrap(), "BIOS");
+        // Non-zero bytes after NUL terminator is rejected:
+        assert_eq!(
+            extract_ascii_name(b"BIOS\0ABC"),
+            Err(ValidationError::InvalidAsciiString)
+        );
+        // Non-ASCII byte is rejected:
+        assert_eq!(
+            extract_ascii_name(&[b'A', 0xFF, 0, 0, 0, 0, 0, 0]),
+            Err(ValidationError::InvalidAsciiString)
+        );
+        // Empty string is rejected:
+        assert_eq!(
+            extract_ascii_name(&[0u8; 8]),
+            Err(ValidationError::InvalidAsciiString)
+        );
+    }
+}
