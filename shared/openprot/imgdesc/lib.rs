@@ -29,8 +29,11 @@ use crypto_tlv::SignatureSignature;
 use imgdesc_tlv::ImageDescriptor;
 use imgdesc_tlv::ImageDescriptorExt;
 use imgdesc_tlv::ImageDomain;
+use imgdesc_tlv::MeasurementDigest;
+use imgdesc_tlv::MeasurementExt;
 use openprot_sha256_sw::sha256;
 use openprot_tlv::TlvItem;
+use zerocopy::IntoBytes;
 
 pub use validator::MAX_UNKNOWN_CHILDREN;
 pub use validator::cast_exact_leaf;
@@ -190,6 +193,17 @@ impl Default for ValidationOptions {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Supported hash algorithms for `Measurement` (`MEAS`) digests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashAlgorithm {
+    Sha2_256,
+    Sha2_384,
+    Sha2_512,
+    Sha3_256,
+    Sha3_384,
+    Sha3_512,
 }
 
 /// Structured validation and verification errors for `ImageDescriptor` 2.0.
@@ -529,6 +543,45 @@ pub trait DescriptorVerifier {
     ) -> Result<(), ValidationError>;
 }
 
+/// Contiguous byte span in flash to be hashed as part of a `measurement_group`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSpan {
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// Controls which measurement groups (`measure_deferred` flag) are hashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasurementScope {
+    /// Verify all `MEAS` groups (default for host tooling `tlvtool imgdesc verify`).
+    All,
+    /// Verify only immediate boot groups (`measure_deferred == false`).
+    BootImmediateOnly,
+    /// Verify only post-boot deferred groups (`measure_deferred == true`).
+    DeferredOnly,
+}
+
+/// Region-measuring trait: abstracts flash reading and multi-span digest verification.
+///
+/// # Implementors
+/// - Host tooling (`tlvtool`): `SliceRegionHasher` (in-memory image slice, SHA-2 and SHA-3)
+/// - Earl Grey target firmware: `SpiFlashRegionHasher` (batches spans via `spi_flash_ops`
+///   IPC to `task_spidev`, streaming SPI flash reads into the hardware `HMAC` `SHA-256` block)
+///
+/// `#![no_std]` firmware callers must pass concrete types for static dispatch rather than `&dyn`.
+pub trait RegionHasher {
+    /// Hashes `spans` in declaration order with `alg` and checks equality with `expected_digest`.
+    fn verify_measurement_group<I>(
+        &self,
+        group: u32,
+        alg: HashAlgorithm,
+        expected_digest: &[u8],
+        spans: I,
+    ) -> Result<(), ValidationError>
+    where
+        I: Iterator<Item = ByteSpan>;
+}
+
 /// Descriptor-signing trait: signs `IMGD` bytes and emits a detached `SIGC` TLV container.
 ///
 /// # Implementors
@@ -541,6 +594,83 @@ pub trait DescriptorSigner {
     /// Signs raw `IMGD` TLV bytes (`imgd_bytes`) and writes a complete `SIGC` TLV (`PKEY` + `SIGN`)
     /// into `out_buf`, returning the number of bytes written.
     fn sign_descriptor(&self, imgd_bytes: &[u8], out_buf: &mut [u8]) -> Result<usize, Self::Error>;
+}
+
+/// Returns an iterator of [`ByteSpan`]s for every `REGN` in `imgd` with `write_protect = true`.
+pub fn write_protected_spans<'a>(
+    imgd: &'a TlvItem<'a, ImageDescriptor>,
+) -> impl Iterator<Item = ByteSpan> + 'a {
+    imgd.region().filter_map(|r| {
+        if r.data.flags.write_protect() {
+            Some(ByteSpan {
+                offset: r.data.offset,
+                size: r.data.size,
+            })
+        } else {
+            None
+        }
+    })
+}
+
+/// Verifies `MEAS` groups in `imgd` according to `scope` (`All`, `BootImmediateOnly`, or
+/// `DeferredOnly`), feeding each group's measured `REGN` spans in the exact order they appear
+/// in `imgd.region()`.
+pub fn verify_all_measurements<H: RegionHasher + ?Sized>(
+    imgd: &TlvItem<'_, ImageDescriptor>,
+    hasher: &H,
+    scope: MeasurementScope,
+) -> Result<(), ValidationError> {
+    for meas in imgd.measurement() {
+        let group = meas.data.measurement_group;
+        let mut expected_deferred: Option<bool> = None;
+        for r in imgd.region() {
+            if r.data.flags.measure() && r.data.measurement_group == group {
+                let d = r.data.flags.measure_deferred();
+                if let Some(prev) = expected_deferred {
+                    if prev != d {
+                        return Err(ValidationError::InconsistentDeferredFlagInGroup { group });
+                    }
+                } else {
+                    expected_deferred = Some(d);
+                }
+            }
+        }
+        let Some(is_deferred) = expected_deferred else {
+            return Err(ValidationError::MeasurementGroupMismatch { group });
+        };
+
+        if (scope == MeasurementScope::BootImmediateOnly && is_deferred)
+            || (scope == MeasurementScope::DeferredOnly && !is_deferred)
+        {
+            continue;
+        }
+
+        let (alg, expected_bytes): (HashAlgorithm, &[u8]) = match meas
+            .digest()
+            .ok_or(ValidationError::MissingMeasurementDigest { group })?
+        {
+            MeasurementDigest::Sha2256(d) => (HashAlgorithm::Sha2_256, d.data.data.as_bytes()),
+            MeasurementDigest::Sha2384(d) => (HashAlgorithm::Sha2_384, d.data.data.as_bytes()),
+            MeasurementDigest::Sha2512(d) => (HashAlgorithm::Sha2_512, d.data.data.as_bytes()),
+            MeasurementDigest::Sha3256(d) => (HashAlgorithm::Sha3_256, d.data.data.as_bytes()),
+            MeasurementDigest::Sha3384(d) => (HashAlgorithm::Sha3_384, d.data.data.as_bytes()),
+            MeasurementDigest::Sha3512(d) => (HashAlgorithm::Sha3_512, d.data.data.as_bytes()),
+        };
+
+        let spans = imgd.region().filter_map(move |r| {
+            if r.data.flags.measure() && r.data.measurement_group == group {
+                Some(ByteSpan {
+                    offset: r.data.offset,
+                    size: r.data.size,
+                })
+            } else {
+                None
+            }
+        });
+
+        hasher.verify_measurement_group(group, alg, expected_bytes, spans)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -626,7 +756,6 @@ mod tests {
     use openprot_tlv::TlvData;
     use openprot_tlv::TlvObject;
     use zerocopy::FromBytes;
-    use zerocopy::IntoBytes;
 
     struct TestValidator {
         expected_offset: Option<u32>,
@@ -699,6 +828,41 @@ mod tests {
         h2.update(hash);
         let s = h2.finalize();
         (r, s)
+    }
+
+    struct SliceHasher<'a>(&'a [u8]);
+
+    impl<'a> RegionHasher for SliceHasher<'a> {
+        fn verify_measurement_group<I>(
+            &self,
+            group: u32,
+            alg: HashAlgorithm,
+            expected_digest: &[u8],
+            spans: I,
+        ) -> Result<(), ValidationError>
+        where
+            I: Iterator<Item = ByteSpan>,
+        {
+            if alg != HashAlgorithm::Sha2_256 {
+                return Err(ValidationError::UnsupportedCryptoAlgorithm);
+            }
+            let mut hasher = Sha256::new();
+            for span in spans {
+                let start = span.offset as usize;
+                let end = start + span.size as usize;
+                let slice = self
+                    .0
+                    .get(start..end)
+                    .ok_or(ValidationError::FlashReadError)?;
+                hasher.update(slice);
+            }
+            let digest = hasher.finalize();
+            if digest.as_slice() == expected_digest {
+                Ok(())
+            } else {
+                Err(ValidationError::RegionHashMismatch { group })
+            }
+        }
     }
 
     fn build_valid_imgd<'a>(buf: &'a mut [u32], flash: &[u8]) -> &'a [u8] {
@@ -1933,6 +2097,66 @@ mod tests {
         assert_eq!(
             verify_imgd_sigc_with_crypto(dyn_crypto, &imgd, &dev_sigc),
             Err(ValidationError::KeyDomainMismatch)
+        );
+    }
+
+    #[test]
+    fn test_deferred_only_measurements_and_write_protected_spans() {
+        let mut flash = [0xAAu8; 0x5000];
+        flash[0x0000..0x2000].fill(0x11);
+        flash[0x4000..0x5000].fill(0x22);
+
+        let mut imgd_buf = [0u32; 256];
+        let imgd_bytes = build_valid_imgd(&mut imgd_buf, &flash);
+        let validator = TestValidator {
+            expected_offset: Some(0x2000),
+            flash_size: Some(0x5000),
+        };
+        let imgd = validator
+            .parse_and_validate_descriptor(imgd_bytes, None)
+            .unwrap();
+
+        // 1. write_protected_spans yields only REGNs with write_protect = true in order:
+        let mut wp_iter = write_protected_spans(&imgd);
+        assert_eq!(
+            wp_iter.next(),
+            Some(ByteSpan {
+                offset: 0x0000,
+                size: 0x2000,
+            })
+        );
+        assert_eq!(
+            wp_iter.next(),
+            Some(ByteSpan {
+                offset: 0x2000,
+                size: 0x2000,
+            })
+        );
+        assert_eq!(wp_iter.next(), None);
+
+        // 2. MeasurementScope::DeferredOnly skips immediate group 1 and checks deferred group 2:
+        // Corrupt immediate boot region (group 1) -> DeferredOnly succeeds, BootImmediateOnly fails:
+        flash[0x0000] ^= 0xFF;
+        let hasher_bad_boot = SliceHasher(&flash);
+        verify_all_measurements(&imgd, &hasher_bad_boot, MeasurementScope::DeferredOnly).unwrap();
+        assert_eq!(
+            verify_all_measurements(&imgd, &hasher_bad_boot, MeasurementScope::BootImmediateOnly),
+            Err(ValidationError::RegionHashMismatch { group: 1 })
+        );
+
+        // Restore boot region and corrupt deferred region (group 2) -> DeferredOnly fails, BootImmediateOnly succeeds:
+        flash[0x0000] ^= 0xFF;
+        flash[0x4000] ^= 0xFF;
+        let hasher_bad_deferred = SliceHasher(&flash);
+        verify_all_measurements(
+            &imgd,
+            &hasher_bad_deferred,
+            MeasurementScope::BootImmediateOnly,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_all_measurements(&imgd, &hasher_bad_deferred, MeasurementScope::DeferredOnly),
+            Err(ValidationError::RegionHashMismatch { group: 2 })
         );
     }
 
