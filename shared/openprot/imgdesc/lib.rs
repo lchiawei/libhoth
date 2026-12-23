@@ -17,6 +17,7 @@
 
 #![no_std]
 
+pub mod streaming;
 pub mod validator;
 
 use crypto_tlv::KeyDomain;
@@ -35,6 +36,19 @@ use openprot_sha256_sw::sha256;
 use openprot_tlv::TlvItem;
 use zerocopy::IntoBytes;
 
+pub use streaming::DescriptorSource;
+pub use streaming::MAX_FIRMWARE_IMGD_WORDS;
+pub use streaming::MAX_PKEY_WORDS;
+pub use streaming::MAX_STREAMED_SIGCS;
+pub use streaming::MAX_UNKNOWN_IMGC_CHILDREN;
+pub use streaming::MAX_UNKNOWN_SIGC_CHILDREN;
+pub use streaming::SIGC_WORK_WORDS;
+pub use streaming::SigcSpan;
+pub use streaming::SliceSource;
+pub use streaming::VALIDATION_SCRATCH_WORDS;
+pub use streaming::peek_streamed_imgd_words;
+pub use streaming::read_pkey_from_span;
+pub use streaming::stream_and_validate_imgd_prefix;
 pub use validator::MAX_UNKNOWN_CHILDREN;
 pub use validator::cast_exact_leaf;
 pub use validator::check_header_allow_padding;
@@ -55,9 +69,6 @@ pub use validator::validate_sigc_structure;
 pub use validator::validate_sign_item;
 pub use validator::validate_vers_item;
 pub use validator::validate_vers_item_with_options;
-
-/// Maximum number of unknown forward-compatible child TLVs permitted inside a `SIGC` container.
-pub const MAX_UNKNOWN_SIGC_CHILDREN: usize = 64;
 
 /// Fixed 16-byte identifier for a primary `ImageDescriptor` (`"ImageDescriptor\0"`).
 pub const IMG_DESCRIPTOR_MAGIC: &[u8; 16] = b"ImageDescriptor\0";
