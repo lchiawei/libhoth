@@ -20,6 +20,7 @@ mod bssl;
 pub mod builder;
 pub mod cli;
 pub mod crypto;
+pub mod imgdesc;
 pub mod inspect;
 pub mod signature;
 
@@ -27,6 +28,7 @@ pub use builder::RecordBuilder;
 pub use builder::UnsignedRecord;
 pub use crypto::Algorithm;
 pub use crypto::KeyBytes;
+pub use imgdesc::ImgDescConfig;
 pub use inspect::inspect_file;
 pub use inspect::inspect_words;
 pub use signature::HybridMaterial;
