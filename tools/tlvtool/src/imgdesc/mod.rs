@@ -14,8 +14,11 @@
 
 //! `ImageDescriptor` 2.0 (`IMGD` / `IMGC`) host tooling modules.
 
+pub(crate) mod composer;
 pub(crate) mod config;
 pub(crate) mod verifier;
+
+pub use composer::compose_flash_image;
 
 pub use config::ImgDescConfig;
 pub use config::MeasurementConfig;
