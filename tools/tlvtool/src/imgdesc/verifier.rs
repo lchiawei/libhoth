@@ -16,8 +16,16 @@
 //! and [`RegionHasher`] for `tlvtool imgdesc verify`.
 
 use crate::crypto::hash_slices;
+use crate::crypto::sha256;
+use crate::crypto::to_hex;
+use crate::imgdesc::ImgDescError;
+use crate::imgdesc::ImgDescResult;
+use crate::imgdesc::with_aligned_tlv_bytes;
+use alloc::format;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
+use openprot_fingerprints::FingerprintableKey;
 use openprot_imgdesc::AuthorizedSigc;
 use openprot_imgdesc::ByteSpan;
 use openprot_imgdesc::DescriptorSource;
@@ -30,15 +38,29 @@ use openprot_imgdesc::StructureValidator;
 use openprot_imgdesc::ValidationError;
 use openprot_imgdesc::ValidationOptions;
 use openprot_imgdesc::VerifiedSigcInfo;
+use openprot_imgdesc::parse_and_validate_krr_root;
+use openprot_imgdesc::validate_sigc_structure;
 use openprot_imgdesc::verify_imgd_sigc_with_crypto;
 use openprot_imgdesc::verify_krr_authorized_spans_streaming;
 use openprot_imgdesc::verify_self_consistent_sigcs_streaming;
+use openprot_imgdesc::verify_sigc_with_crypto;
+use openprot_tlv::TlvData;
 use openprot_tlv::TlvItem;
+use openprot_tlv::TlvQuery;
+use proto::crypto::PublicKeyExt;
+use proto::crypto::PublicKeyKeyMaterial;
+use proto::crypto::SignatureContainerExt;
+use proto::crypto::SignatureExt;
+use proto::crypto::SignatureSignature;
+use proto::key_rotation::SealedDescriptorExt;
+use proto::key_rotation::SignedDescriptorExt;
+use zerocopy::IntoBytes;
 
 /// Distinct `ValidationError::CryptoBackendError` codes emitted by host BoringSSL adapters.
 pub const CRYPTO_BACKEND_ERR_P384: u32 = 1;
 pub const CRYPTO_BACKEND_ERR_MLDSA44: u32 = 2;
 pub const CRYPTO_BACKEND_ERR_HASH: u32 = 3;
+pub const CRYPTO_BACKEND_ERR_P256: u32 = 4;
 
 /// Host BoringSSL implementation of [`ImgDescCrypto`] (computes `SHA-384(message)` for
 /// ECDSA P-384, FIPS 204 Pure ML-DSA-44 verification over raw `message` bytes, and
@@ -171,13 +193,250 @@ impl<'a> RegionHasher for SliceRegionHasher<'a> {
     }
 }
 
+/// Trust provenance of the KRR input used during descriptor verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KrrTrustMode {
+    /// Signed `KRSD` verified with a `KeyDomain::ROTR` key matching `--expected-rotr-fingerprint`.
+    KrsdRotrPinned,
+    /// Signed `KRSD` verified with a `KeyDomain::ROTR` key, without fingerprint pinning.
+    KrsdRotrUnpinned,
+    /// Sealed `KRSL` container (structure validated only; hardware `KMAC256` seal is not verified on host).
+    KrslUnverifiedOnHost,
+    /// Unsigned bare `KROT` container (structure validated only; no signature verified).
+    KrotUnsigned,
+}
+
+impl core::fmt::Display for KrrTrustMode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::KrsdRotrPinned => f.write_str("KRSD (ROTR verified, fingerprint pinned)"),
+            Self::KrsdRotrUnpinned => f.write_str(
+                "KRSD (ROTR verified, UNPINNED; pass --expected-rotr-fingerprint to pin)",
+            ),
+            Self::KrslUnverifiedOnHost => f.write_str(
+                "KRSL (UNVERIFIED on host: hardware KMAC256 seal cannot be checked off-device)",
+            ),
+            Self::KrotUnsigned => f.write_str("KROT (UNSIGNED: bare KROT is not authenticated)"),
+        }
+    }
+}
+
+/// Owned, 4-byte-aligned verified `KROT` descriptor extracted from a `KRSD`, `KRSL`, or bare `KROT`
+/// together with its [`KrrTrustMode`].
+#[derive(Debug, Clone)]
+pub struct VerifiedKrr {
+    krot_words: Vec<u32>,
+    trust_mode: KrrTrustMode,
+}
+
+impl VerifiedKrr {
+    /// Borrows the validated `KROT` TLV item.
+    pub fn krot(&self) -> ImgDescResult<TlvItem<'_, proto::key_rotation::Descriptor>> {
+        TlvData::overlay(&self.krot_words)
+            .iter::<proto::key_rotation::Descriptor>()
+            .next()
+            .ok_or_else(|| {
+                ImgDescError::Krr("Verified KRR is missing inner KROT descriptor".to_string())
+            })
+    }
+
+    /// Raw wire bytes of the extracted `KROT` container.
+    pub fn krot_bytes(&self) -> &[u8] {
+        self.krot_words.as_bytes()
+    }
+
+    /// Trust provenance of the source KRR container.
+    pub fn trust_mode(&self) -> KrrTrustMode {
+        self.trust_mode
+    }
+}
+
+/// Verifies a single `KRSD` `ROTR` `SIGC` over `krot_bytes`.
+///
+/// Scopes `HybridP256MlDsa44` (`M4P2`) verification strictly to `KRSD` `ROTR` records
+/// (matching `tlvtool krr sign`, SHA-256 over `krot_bytes` for P-256 plus Pure ML-DSA-44).
+/// All other algorithms delegate to [`verify_sigc_with_crypto`] (`M4P3` / `ML44` only).
+fn verify_krsd_rotr_sigc(
+    krot_bytes: &[u8],
+    sigc: &TlvItem<'_, proto::crypto::SignatureContainer>,
+) -> core::result::Result<(), ValidationError> {
+    validate_sigc_structure(sigc)?;
+    let pkey = sigc
+        .public_key()
+        .ok_or(ValidationError::MalformedSignatureContainer)?;
+    let sign = sigc
+        .signature()
+        .ok_or(ValidationError::MalformedSignatureContainer)?;
+    if let (
+        Some(PublicKeyKeyMaterial::HybridP256Mldsa(pk)),
+        Some(SignatureSignature::HybridP256Mldsa(sig)),
+    ) = (pkey.key_material(), sign.signature())
+    {
+        let x: &[u8; 32] = zerocopy::transmute_ref!(&pk.data.x);
+        let y: &[u8; 32] = zerocopy::transmute_ref!(&pk.data.y);
+        let r: &[u8; 32] = zerocopy::transmute_ref!(&sig.data.r);
+        let s: &[u8; 32] = zerocopy::transmute_ref!(&sig.data.s);
+        let digest = sha256(krot_bytes);
+        let ecdsa_ok = crate::bssl::p256_verify_p1363(x, y, &digest, r, s)
+            .map_err(|_| ValidationError::CryptoBackendError(CRYPTO_BACKEND_ERR_P256))?;
+        if !ecdsa_ok {
+            return Err(ValidationError::InvalidEcdsaSignature);
+        }
+        let mldsa_ok = crate::bssl::mldsa44_verify(&pk.data.mldsa, &sig.data.mldsa, krot_bytes)
+            .map_err(|_| ValidationError::CryptoBackendError(CRYPTO_BACKEND_ERR_MLDSA44))?;
+        if !mldsa_ok {
+            return Err(ValidationError::InvalidMldsaSignature);
+        }
+        return Ok(());
+    }
+    verify_sigc_with_crypto(&HostCrypto, krot_bytes, sigc)
+}
+
+/// Parses and validates a KRR binary (`KRSD`, `KRSL`, or bare `KROT`) and extracts its
+/// inner `KROT` (`proto::key_rotation::Descriptor`) and [`KrrTrustMode`].
+///
+/// Trust boundary note:
+/// - For `KRSD`, every attached `SIGC` must carry `KeyDomain::ROTR`, and at least one
+///   `SIGC` must verify cryptographically (`1-of-N` over `M4P3`, `M4P2`, and `ML44`,
+///   continuing past invalid or unsupported sibling `ROTR` signatures). Use
+///   [`parse_and_verify_krr_with_pin`] to pin a trusted `ROTR` key SHA2-256 fingerprint.
+/// - For `KRSL`, only TLV structure is validated; its hardware `KMAC256` seal is NOT
+///   cryptographically verified on host because the device key is unavailable.
+/// - For bare `KROT`, only TLV structure is validated; no signature is checked.
+pub fn parse_and_verify_krr(krr_bytes: &[u8]) -> ImgDescResult<VerifiedKrr> {
+    parse_and_verify_krr_with_pin(krr_bytes, None)
+}
+
+/// Like [`parse_and_verify_krr`], with optional `ROTR` public-key SHA2-256 fingerprint
+/// pinning (`expected_rotr_fingerprint`).
+///
+/// When `expected_rotr_fingerprint` is `Some`, `krr_bytes` must be a `KRSD` container
+/// and at least one verified `KeyDomain::ROTR` `SIGC` must match that fingerprint.
+pub fn parse_and_verify_krr_with_pin(
+    krr_bytes: &[u8],
+    expected_rotr_fingerprint: Option<&[u8; 32]>,
+) -> ImgDescResult<VerifiedKrr> {
+    with_aligned_tlv_bytes(krr_bytes, |aligned| {
+        let first = parse_and_validate_krr_root(aligned).map_err(ImgDescError::Validation)?;
+
+        let (krot, trust_mode) =
+            if let Some(krsd) = first.cast::<proto::key_rotation::SignedDescriptor>() {
+                let krot = krsd.descriptor().ok_or_else(|| {
+                    ImgDescError::Krr("KRSD is missing inner KROT descriptor".to_string())
+                })?;
+                let krot_bytes = krot.container.as_bytes();
+                let mut total_sigcs = 0usize;
+                let mut verified_count = 0usize;
+                let mut first_err: Option<ValidationError> = None;
+                let mut matched_pin = false;
+                for sigc in krsd.signature() {
+                    total_sigcs += 1;
+                    let pkey = sigc.public_key().ok_or_else(|| {
+                        ImgDescError::Krr("KRSD SIGC is missing PublicKey (PKEY)".to_string())
+                    })?;
+                    if pkey.data.key_domain != proto::crypto::KeyDomain::ROTR {
+                        return Err(ImgDescError::Krr(format!(
+                            "KRSD signature key domain must be KeyDomain::ROTR (got {:?})",
+                            pkey.data.key_domain
+                        )));
+                    }
+                    match verify_krsd_rotr_sigc(krot_bytes, &sigc) {
+                        Ok(()) => {
+                            verified_count += 1;
+                            if let Some(expected_fp) = expected_rotr_fingerprint
+                                && pkey
+                                    .key_material()
+                                    .map(|km| km.fingerprint_sha256())
+                                    .as_ref()
+                                    == Some(expected_fp)
+                            {
+                                matched_pin = true;
+                            }
+                        }
+                        Err(e @ ValidationError::CryptoBackendError(_)) => {
+                            return Err(ImgDescError::Validation(e));
+                        }
+                        Err(
+                            e @ (ValidationError::InvalidEcdsaSignature
+                            | ValidationError::InvalidMldsaSignature
+                            | ValidationError::InvalidSignature
+                            | ValidationError::UnsupportedCryptoAlgorithm),
+                        ) => match (first_err, e) {
+                            (None, err) => first_err = Some(err),
+                            (Some(ValidationError::UnsupportedCryptoAlgorithm), err)
+                                if err != ValidationError::UnsupportedCryptoAlgorithm =>
+                            {
+                                first_err = Some(err);
+                            }
+                            _ => {}
+                        },
+                        Err(e) => return Err(ImgDescError::Validation(e)),
+                    }
+                }
+                if total_sigcs == 0 {
+                    return Err(ImgDescError::Krr(
+                        "KRSD contains no SIGC signatures".to_string(),
+                    ));
+                }
+                if verified_count == 0 {
+                    return Err(ImgDescError::SignatureVerificationFailed(
+                        first_err.unwrap_or(ValidationError::NoValidSignatureFound),
+                    ));
+                }
+                let mode = if let Some(expected_fp) = expected_rotr_fingerprint {
+                    if !matched_pin {
+                        return Err(ImgDescError::Krr(format!(
+                            "No verified ROTR signature in KRSD matched expected fingerprint {}",
+                            to_hex(expected_fp)
+                        )));
+                    }
+                    KrrTrustMode::KrsdRotrPinned
+                } else {
+                    KrrTrustMode::KrsdRotrUnpinned
+                };
+                (krot, mode)
+            } else if let Some(krsl) = first.cast::<proto::key_rotation::SealedDescriptor>() {
+                if expected_rotr_fingerprint.is_some() {
+                    return Err(ImgDescError::Krr(
+                        "ROTR fingerprint pinning requires a signed KRSD container (got KRSL)"
+                            .to_string(),
+                    ));
+                }
+                let krot = krsl.descriptor().ok_or_else(|| {
+                    ImgDescError::Krr("KRSL is missing inner KROT descriptor".to_string())
+                })?;
+                (krot, KrrTrustMode::KrslUnverifiedOnHost)
+            } else if let Some(krot) = first.cast::<proto::key_rotation::Descriptor>() {
+                if expected_rotr_fingerprint.is_some() {
+                    return Err(ImgDescError::Krr(
+                        "ROTR fingerprint pinning requires a signed KRSD container (got bare KROT)"
+                            .to_string(),
+                    ));
+                }
+                (krot, KrrTrustMode::KrotUnsigned)
+            } else {
+                return Err(ImgDescError::Krr(
+                    "Expected 'KRSD', 'KRSL', or 'KROT' root container in KRR file".to_string(),
+                ));
+            };
+
+        Ok(VerifiedKrr {
+            krot_words: krot.container.as_words().to_vec(),
+            trust_mode,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RecordBuilder;
+    use crate::crypto::Algorithm;
     use crate::crypto::mldsa44_sign_imgd;
     use crate::crypto::p384_sign;
     use crate::crypto::sha256;
     use crate::crypto::sha384;
+    use openprot_tlv::TlvBuilder;
 
     #[test]
     fn test_host_crypto_p384_mldsa44_and_sha384() {
@@ -250,5 +509,441 @@ mod tests {
             ),
             Err(ValidationError::FlashReadError)
         );
+    }
+
+    #[test]
+    fn test_parse_and_verify_krr_1ofn_dual_m4p2_m4p3_rotr_pin_and_trust_modes() {
+        let unsigned = RecordBuilder::new()
+            .version(2)
+            .image_vendor("GOOGLE")
+            .image_family("TESTFAM")
+            .add_fingerprint(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Algorithm::Mldsa,
+                [0xAA; 32],
+            )
+            .build_unsigned()
+            .unwrap();
+        let krot_bytes = unsigned.as_bytes();
+        let bare_krr = parse_and_verify_krr(krot_bytes).unwrap();
+        assert_eq!(bare_krr.trust_mode(), KrrTrustMode::KrotUnsigned);
+        assert!(parse_and_verify_krr_with_pin(krot_bytes, Some(&[0x11; 32])).is_err());
+
+        // Unaligned 1-byte-shifted KRR slice must still parse cleanly via with_aligned_tlv_bytes.
+        let mut unaligned_krot = vec![0xA5u8];
+        unaligned_krot.extend_from_slice(krot_bytes);
+        assert_eq!(
+            parse_and_verify_krr(&unaligned_krot[1..])
+                .unwrap()
+                .trust_mode(),
+            KrrTrustMode::KrotUnsigned
+        );
+
+        let mut ec_priv = [0u8; 48];
+        ec_priv[47] = 19;
+        let mldsa_seed = [0x33u8; 32];
+        let krot_sha384 = sha384(krot_bytes).unwrap();
+        let ((r_le, s_le), (x_le, y_le)) = p384_sign(&ec_priv, &krot_sha384).unwrap();
+        let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(&mldsa_seed, krot_bytes).unwrap();
+
+        let m4p3_sigc = protobuf::proto!(crypto_rust_proto::SignatureContainer {
+            public_key: crypto_rust_proto::PublicKey {
+                key_domain: crypto_rust_proto::KeyDomain::Rotr,
+                hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44PublicMaterial {
+                    x: x_le.to_vec(),
+                    y: y_le.to_vec(),
+                    mldsa: mldsa_pk.to_vec(),
+                },
+            },
+            signature: crypto_rust_proto::Signature {
+                hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44Signature {
+                    r: r_le.to_vec(),
+                    s: s_le.to_vec(),
+                    mldsa: mldsa_sig.to_vec(),
+                },
+            },
+        });
+        let m4p2_sigc = protobuf::proto!(crypto_rust_proto::SignatureContainer {
+            public_key: crypto_rust_proto::PublicKey {
+                key_domain: crypto_rust_proto::KeyDomain::Rotr,
+                hybrid_p256_mldsa: crypto_rust_proto::HybridP256MlDsa44PublicMaterial {
+                    x: vec![0x11u8; 32],
+                    y: vec![0x22u8; 32],
+                    mldsa: mldsa_pk.to_vec(),
+                },
+            },
+            signature: crypto_rust_proto::Signature {
+                hybrid_p256_mldsa: crypto_rust_proto::HybridP256MlDsa44Signature {
+                    r: vec![0x33u8; 32],
+                    s: vec![0x44u8; 32],
+                    mldsa: mldsa_sig.to_vec(),
+                },
+            },
+        });
+
+        let sigc_words = openprot_tlv_proto_conv::message_to_tlv(
+            key_rotation_descriptor::descriptor_set(),
+            &m4p3_sigc,
+        )
+        .unwrap();
+        let m4p2_words = openprot_tlv_proto_conv::message_to_tlv(
+            key_rotation_descriptor::descriptor_set(),
+            &m4p2_sigc,
+        )
+        .unwrap();
+
+        let krot_data = TlvData::overlay_bytes(krot_bytes).unwrap();
+        let krot_item = krot_data
+            .iter::<proto::key_rotation::Descriptor>()
+            .next()
+            .unwrap();
+        let sigc_data = TlvData::overlay(&sigc_words);
+        let sigc_item = sigc_data
+            .iter::<proto::crypto::SignatureContainer>()
+            .next()
+            .unwrap();
+        let m4p2_data = TlvData::overlay(&m4p2_words);
+        let m4p2_item = m4p2_data
+            .iter::<proto::crypto::SignatureContainer>()
+            .next()
+            .unwrap();
+
+        let mut fp_input = Vec::with_capacity(96 + 1312);
+        fp_input.extend_from_slice(&x_le);
+        fp_input.extend_from_slice(&y_le);
+        fp_input.extend_from_slice(&mldsa_pk);
+        let rotr_fp = sha256(&fp_input);
+
+        // Dual-signed transitional [M4P2, M4P3] KRSD must pass 1-of-N ROTR verification!
+        let mut dual_buf = vec![0u32; 4096];
+        let (_, mut dual_krsd) =
+            TlvBuilder::new::<proto::key_rotation::SignedDescriptor>(&mut dual_buf).unwrap();
+        dual_krsd.add_copy(&krot_item).unwrap();
+        dual_krsd.add_copy(&m4p2_item).unwrap();
+        dual_krsd.add_copy(&sigc_item).unwrap();
+        let dual_krsd_bytes = dual_krsd.finish().into_bytes(&dual_buf).unwrap().to_vec();
+
+        assert_eq!(
+            parse_and_verify_krr(&dual_krsd_bytes).unwrap().trust_mode(),
+            KrrTrustMode::KrsdRotrUnpinned
+        );
+        assert_eq!(
+            parse_and_verify_krr_with_pin(&dual_krsd_bytes, Some(&rotr_fp))
+                .unwrap()
+                .trust_mode(),
+            KrrTrustMode::KrsdRotrPinned
+        );
+        assert!(parse_and_verify_krr_with_pin(&dual_krsd_bytes, Some(&[0xFF; 32])).is_err());
+
+        // KRSL returns KrslUnverifiedOnHost and rejects pinning.
+        let mut krsl_buf = vec![0u32; 1024];
+        let (_, mut krsl) =
+            TlvBuilder::new::<proto::key_rotation::SealedDescriptor>(&mut krsl_buf).unwrap();
+        krsl.add_copy(&krot_item).unwrap();
+        krsl.add_in::<proto::crypto::KRSeal, _>(|_, seal| {
+            let mac = seal.add::<proto::crypto::Kmac256Seal>()?;
+            mac.data = [0x5A5A_5A5A; 8];
+            Ok(())
+        })
+        .unwrap();
+        let krsl_bytes = krsl.finish().into_bytes(&krsl_buf).unwrap().to_vec();
+        assert_eq!(
+            parse_and_verify_krr(&krsl_bytes).unwrap().trust_mode(),
+            KrrTrustMode::KrslUnverifiedOnHost
+        );
+        assert!(parse_and_verify_krr_with_pin(&krsl_bytes, Some(&rotr_fp)).is_err());
+
+        // Standalone P-384 SIGC (with no supported sibling) must fail closed.
+        let p384_sigc = protobuf::proto!(crypto_rust_proto::SignatureContainer {
+            public_key: crypto_rust_proto::PublicKey {
+                key_domain: crypto_rust_proto::KeyDomain::Rotr,
+                p384: crypto_rust_proto::P384PublicMaterial {
+                    x: x_le.to_vec(),
+                    y: y_le.to_vec(),
+                },
+            },
+            signature: crypto_rust_proto::Signature {
+                p384: crypto_rust_proto::P384Signature {
+                    r: r_le.to_vec(),
+                    s: s_le.to_vec(),
+                },
+            },
+        });
+        let p384_sigc_words = openprot_tlv_proto_conv::message_to_tlv(
+            key_rotation_descriptor::descriptor_set(),
+            &p384_sigc,
+        )
+        .unwrap();
+        let p384_sigc_data = TlvData::overlay(&p384_sigc_words);
+        let p384_sigc_item = p384_sigc_data
+            .iter::<proto::crypto::SignatureContainer>()
+            .next()
+            .unwrap();
+        let mut bad_buf = vec![0u32; 2048];
+        let (_, mut bad_krsd) =
+            TlvBuilder::new::<proto::key_rotation::SignedDescriptor>(&mut bad_buf).unwrap();
+        bad_krsd.add_copy(&krot_item).unwrap();
+        bad_krsd.add_copy(&p384_sigc_item).unwrap();
+        let bad_krsd_bytes = bad_krsd.finish().into_bytes(&bad_buf).unwrap().to_vec();
+        let err =
+            parse_and_verify_krr(&bad_krsd_bytes).expect_err("standalone P-384 KRSD must fail");
+        assert!(
+            matches!(
+                err,
+                ImgDescError::SignatureVerificationFailed(
+                    ValidationError::UnsupportedCryptoAlgorithm
+                )
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_and_verify_krr_m4p2_signed_record_builder_and_tamper() {
+        use crate::crypto::from_hex;
+        use crate::signature::HybridMaterial;
+        use crate::signature::SignedRecordBuilder;
+
+        let unsigned = RecordBuilder::new()
+            .version(2)
+            .image_vendor("GOOGLE")
+            .image_family("TESTFAM")
+            .add_fingerprint(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Algorithm::Mldsa,
+                [0xAA; 32],
+            )
+            .build_unsigned()
+            .unwrap();
+        assert_eq!(
+            to_hex(&sha256(unsigned.as_bytes())),
+            "2318270e98839b83fa9862fe6e4aac0345db994a2d02c5c3a2f0957edbc20aa6"
+        );
+
+        // Real P-256 public key and ECDSA-SHA256 signature (big-endian X||Y and r||s)
+        // over the deterministic KROT bytes above.
+        let p256_pub_be = from_hex(
+            "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+             7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+        )
+        .unwrap();
+        let p256_sig_be = from_hex(
+            "156f139c46c3f0dfd8ed32ddae83a710033a8c3d58bf02efe023aefd749d54ce\
+             6580304b575d06b834a1c377d701fbd65dfab968cc94ddd469fa029c61aa9b6a",
+        )
+        .unwrap();
+        let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(&[0x77u8; 32], unsigned.as_bytes()).unwrap();
+
+        let signed = SignedRecordBuilder::new(unsigned.clone())
+            .add_hybrid_signature(
+                crypto_rust_proto::KeyDomain::Rotr,
+                &HybridMaterial {
+                    ec_public_key: p256_pub_be.as_slice(),
+                    mldsa_public_key: mldsa_pk.as_slice(),
+                    ec_signature: p256_sig_be.as_slice(),
+                    mldsa_signature: mldsa_sig.as_slice(),
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let otp_fp: [u8; 32] = from_hex(signed.otp_fingerprint().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        assert_eq!(
+            parse_and_verify_krr(signed.as_bytes())
+                .unwrap()
+                .trust_mode(),
+            KrrTrustMode::KrsdRotrUnpinned
+        );
+        assert_eq!(
+            parse_and_verify_krr_with_pin(signed.as_bytes(), Some(&otp_fp))
+                .unwrap()
+                .trust_mode(),
+            KrrTrustMode::KrsdRotrPinned
+        );
+        let mut wrong_fp = otp_fp;
+        wrong_fp[0] ^= 0xFF;
+        assert!(matches!(
+            parse_and_verify_krr_with_pin(signed.as_bytes(), Some(&wrong_fp)),
+            Err(ImgDescError::Krr(_))
+        ));
+
+        // Tampering ECDSA P-256 signature must fail with InvalidEcdsaSignature.
+        let mut bad_ec_sig = p256_sig_be.clone();
+        bad_ec_sig[0] ^= 0x01;
+        let bad_ec_krsd = SignedRecordBuilder::new(unsigned.clone())
+            .add_hybrid_signature(
+                crypto_rust_proto::KeyDomain::Rotr,
+                &HybridMaterial {
+                    ec_public_key: p256_pub_be.as_slice(),
+                    mldsa_public_key: mldsa_pk.as_slice(),
+                    ec_signature: bad_ec_sig.as_slice(),
+                    mldsa_signature: mldsa_sig.as_slice(),
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            parse_and_verify_krr(bad_ec_krsd.as_bytes()),
+            Err(ImgDescError::SignatureVerificationFailed(
+                ValidationError::InvalidEcdsaSignature
+            ))
+        ));
+
+        // Tampering ML-DSA-44 signature must fail with InvalidMldsaSignature.
+        let mut bad_mldsa_sig = mldsa_sig;
+        bad_mldsa_sig[0] ^= 0x01;
+        let bad_mldsa_krsd = SignedRecordBuilder::new(unsigned)
+            .add_hybrid_signature(
+                crypto_rust_proto::KeyDomain::Rotr,
+                &HybridMaterial {
+                    ec_public_key: p256_pub_be.as_slice(),
+                    mldsa_public_key: mldsa_pk.as_slice(),
+                    ec_signature: p256_sig_be.as_slice(),
+                    mldsa_signature: bad_mldsa_sig.as_slice(),
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            parse_and_verify_krr(bad_mldsa_krsd.as_bytes()),
+            Err(ImgDescError::SignatureVerificationFailed(
+                ValidationError::InvalidMldsaSignature
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_parse_and_verify_krr_1ofn_continues_past_tampered_first_sigc() {
+        let unsigned = RecordBuilder::new()
+            .version(2)
+            .image_vendor("GOOGLE")
+            .image_family("TESTFAM")
+            .add_fingerprint(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Algorithm::Mldsa,
+                [0xBB; 32],
+            )
+            .build_unsigned()
+            .unwrap();
+        let krot_bytes = unsigned.as_bytes();
+        let krot_sha384 = sha384(krot_bytes).unwrap();
+
+        let mut ec_priv = [0u8; 48];
+        ec_priv[47] = 29;
+        let ((r_le, s_le), (x_le, y_le)) = p384_sign(&ec_priv, &krot_sha384).unwrap();
+        let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(&[0x55u8; 32], krot_bytes).unwrap();
+
+        let make_m4p3 = |r: [u8; 48], s: [u8; 48], m_sig: [u8; 2420]| {
+            let proto = protobuf::proto!(crypto_rust_proto::SignatureContainer {
+                public_key: crypto_rust_proto::PublicKey {
+                    key_domain: crypto_rust_proto::KeyDomain::Rotr,
+                    hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44PublicMaterial {
+                        x: x_le.to_vec(),
+                        y: y_le.to_vec(),
+                        mldsa: mldsa_pk.to_vec(),
+                    },
+                },
+                signature: crypto_rust_proto::Signature {
+                    hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44Signature {
+                        r: r.to_vec(),
+                        s: s.to_vec(),
+                        mldsa: m_sig.to_vec(),
+                    },
+                },
+            });
+            openprot_tlv_proto_conv::message_to_tlv(
+                key_rotation_descriptor::descriptor_set(),
+                &proto,
+            )
+            .unwrap()
+        };
+
+        let mut bad_r = r_le;
+        bad_r[0] ^= 0x01;
+        let mut bad_mldsa = mldsa_sig;
+        bad_mldsa[0] ^= 0x01;
+
+        let valid_words = make_m4p3(r_le, s_le, mldsa_sig);
+        let bad_ec_words = make_m4p3(bad_r, s_le, mldsa_sig);
+        let bad_mldsa_words = make_m4p3(r_le, s_le, bad_mldsa);
+
+        let mut fp_input = Vec::with_capacity(96 + 1312);
+        fp_input.extend_from_slice(&x_le);
+        fp_input.extend_from_slice(&y_le);
+        fp_input.extend_from_slice(&mldsa_pk);
+        let rotr_fp = sha256(&fp_input);
+
+        let krot_data = TlvData::overlay_bytes(krot_bytes).unwrap();
+        let krot_item = krot_data
+            .iter::<proto::key_rotation::Descriptor>()
+            .next()
+            .unwrap();
+        let build_krsd = |sigcs: &[&[u32]]| {
+            let mut buf = vec![0u32; 4096];
+            let (_, mut krsd) =
+                TlvBuilder::new::<proto::key_rotation::SignedDescriptor>(&mut buf).unwrap();
+            krsd.add_copy(&krot_item).unwrap();
+            for words in sigcs {
+                let item = TlvData::overlay(words)
+                    .iter::<proto::crypto::SignatureContainer>()
+                    .next()
+                    .unwrap();
+                krsd.add_copy(&item).unwrap();
+            }
+            krsd.finish().into_bytes(&buf).unwrap().to_vec()
+        };
+
+        // 1st M4P3 ROTR SIGC tampered (ECDSA) + 2nd valid pinned M4P3 ROTR SIGC -> PASSES!
+        let krsd_bad_ec_first = build_krsd(&[&bad_ec_words, &valid_words]);
+        assert_eq!(
+            parse_and_verify_krr_with_pin(&krsd_bad_ec_first, Some(&rotr_fp))
+                .unwrap()
+                .trust_mode(),
+            KrrTrustMode::KrsdRotrPinned
+        );
+
+        // 1st M4P3 ROTR SIGC tampered (ML-DSA) + 2nd valid pinned M4P3 ROTR SIGC -> PASSES!
+        let krsd_bad_mldsa_first = build_krsd(&[&bad_mldsa_words, &valid_words]);
+        assert_eq!(
+            parse_and_verify_krr_with_pin(&krsd_bad_mldsa_first, Some(&rotr_fp))
+                .unwrap()
+                .trust_mode(),
+            KrrTrustMode::KrsdRotrPinned
+        );
+
+        // Concrete verification failure takes precedence over UnsupportedCryptoAlgorithm.
+        let p384_proto = protobuf::proto!(crypto_rust_proto::SignatureContainer {
+            public_key: crypto_rust_proto::PublicKey {
+                key_domain: crypto_rust_proto::KeyDomain::Rotr,
+                p384: crypto_rust_proto::P384PublicMaterial {
+                    x: x_le.to_vec(),
+                    y: y_le.to_vec(),
+                },
+            },
+            signature: crypto_rust_proto::Signature {
+                p384: crypto_rust_proto::P384Signature {
+                    r: r_le.to_vec(),
+                    s: s_le.to_vec(),
+                },
+            },
+        });
+        let p384_words = openprot_tlv_proto_conv::message_to_tlv(
+            key_rotation_descriptor::descriptor_set(),
+            &p384_proto,
+        )
+        .unwrap();
+        let krsd_unsup_then_bad = build_krsd(&[&p384_words, &bad_ec_words]);
+        assert!(matches!(
+            parse_and_verify_krr(&krsd_unsup_then_bad),
+            Err(ImgDescError::SignatureVerificationFailed(
+                ValidationError::InvalidEcdsaSignature
+            ))
+        ));
     }
 }

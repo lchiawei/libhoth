@@ -32,9 +32,14 @@ pub use config::parse_key_domain;
 pub use verifier::HostCrypto;
 pub use verifier::HostDescriptorVerifier;
 pub use verifier::HostStructureValidator;
+pub use verifier::KrrTrustMode;
 pub use verifier::SliceRegionHasher;
+pub use verifier::VerifiedKrr;
+pub use verifier::parse_and_verify_krr;
+pub use verifier::parse_and_verify_krr_with_pin;
 
 use crate::bssl::BsslBackendError;
+use alloc::format;
 use alloc::string::String;
 use openprot_imgdesc::ValidationError;
 
@@ -67,3 +72,28 @@ pub enum ImgDescError {
 
 /// Convenience result alias for public `tlvtool::imgdesc` APIs.
 pub type ImgDescResult<T> = std::result::Result<T, ImgDescError>;
+
+/// Runs `f` on a 4-byte-aligned view of `bytes`, borrowing directly when already
+/// 4-byte aligned and copying into an aligned `Vec<u32>` otherwise.
+pub(crate) fn with_aligned_tlv_bytes<T>(
+    bytes: &[u8],
+    f: impl FnOnce(&[u8]) -> ImgDescResult<T>,
+) -> ImgDescResult<T> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ImgDescError::Tlv(format!(
+            "Malformed TLV container: length ({} bytes) is not 4-byte aligned",
+            bytes.len()
+        )));
+    }
+    if (bytes.as_ptr() as usize).is_multiple_of(4) {
+        return f(bytes);
+    }
+    let words: alloc::vec::Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    f(zerocopy::IntoBytes::as_bytes(words.as_slice()))
+}
