@@ -20,8 +20,10 @@ use crate::crypto::sha256;
 use crate::crypto::to_hex;
 use crate::imgdesc::ImgDescError;
 use crate::imgdesc::ImgDescResult;
+use crate::imgdesc::config::format_fixed_name_lossless;
 use crate::imgdesc::with_aligned_tlv_bytes;
 use alloc::format;
+use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -35,6 +37,7 @@ use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
 use openprot_imgdesc::ImgDescCrypto;
 use openprot_imgdesc::MAX_FIRMWARE_IMGD_WORDS;
 use openprot_imgdesc::MAX_STREAMED_SIGCS;
+use openprot_imgdesc::MeasurementScope;
 use openprot_imgdesc::REGION_ALIGNMENT;
 use openprot_imgdesc::RegionHasher;
 use openprot_imgdesc::SIGC_WORK_WORDS;
@@ -50,6 +53,7 @@ use openprot_imgdesc::parse_and_validate_krr_root;
 use openprot_imgdesc::peek_streamed_imgd_words;
 use openprot_imgdesc::stream_and_validate_imgc;
 use openprot_imgdesc::validate_sigc_structure;
+use openprot_imgdesc::verify_descriptor_streaming;
 use openprot_imgdesc::verify_imgd_sigc_with_crypto;
 use openprot_imgdesc::verify_krr_authorized_spans_streaming;
 use openprot_imgdesc::verify_self_consistent_sigcs_streaming;
@@ -64,6 +68,7 @@ use proto::crypto::PublicKeyKeyMaterial;
 use proto::crypto::SignatureContainerExt;
 use proto::crypto::SignatureExt;
 use proto::crypto::SignatureSignature;
+use proto::imgdesc::ImageDescriptorExt;
 use proto::key_rotation::SealedDescriptorExt;
 use proto::key_rotation::SignedDescriptorExt;
 use zerocopy::FromBytes;
@@ -683,6 +688,333 @@ pub fn scan_flash_for_imgdesc(flash_bytes: &[u8]) -> ImgDescResult<(usize, &[u8]
     )))
 }
 
+/// Structured result returned by [`verify_imgdesc_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationReport {
+    pub vendor: String,
+    pub family: String,
+    pub descriptor_offset: u32,
+    pub imgd_digest: [u8; 32],
+    pub sigc_count: usize,
+    pub krr_trust_mode: Option<KrrTrustMode>,
+    pub verified_sigc_index: usize,
+    pub verified_key_index: u16,
+    pub measurement_groups_verified: usize,
+    pub total_measurement_groups: usize,
+    pub measurements_hashed: bool,
+    pub measurement_scope: MeasurementScope,
+}
+
+impl core::fmt::Display for VerificationReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let sig_summary = if let Some(trust_mode) = self.krr_trust_mode {
+            let key_label = if self.verified_key_index == u16::MAX {
+                "IDDG".to_string()
+            } else {
+                format!("KFIP[{}]", self.verified_key_index)
+            };
+            format!(
+                "1 of {} verified (SIGC[{}], {key_label}; {trust_mode})",
+                self.sigc_count, self.verified_sigc_index
+            )
+        } else {
+            format!(
+                "all {} verified (self-consistent, no --krr)",
+                self.sigc_count
+            )
+        };
+        let meas_summary = if self.measurements_hashed {
+            format!(
+                "{} group(s) hashed and verified ({:?})",
+                self.measurement_groups_verified, self.measurement_scope
+            )
+        } else {
+            format!(
+                "{} group(s) structurally checked (no base image provided)",
+                self.total_measurement_groups
+            )
+        };
+        let trust_line = match self.krr_trust_mode {
+            Some(mode) => format!("\n  KRR Trust Mode   : {mode}"),
+            None => String::new(),
+        };
+        write!(
+            f,
+            "ImageDescriptor verification PASSED\n  Vendor / Family : {} / {}\n  Descriptor Offset: 0x{:08x}\n  SHA-256(IMGD)    : {}\n  Signatures (SIGC): {sig_summary}{trust_line}\n  Measurements     : {meas_summary}",
+            self.vendor,
+            self.family,
+            self.descriptor_offset,
+            to_hex(&self.imgd_digest),
+        )
+    }
+}
+
+/// Options for [`verify_imgdesc_bytes`].
+pub struct VerifyOptions<'a> {
+    pub file_bytes: &'a [u8],
+    pub image_bytes: Option<&'a [u8]>,
+    pub krr_bytes: Option<&'a [u8]>,
+    pub expected_rotr_fingerprint: Option<[u8; 32]>,
+    pub offset: Option<u32>,
+    pub flash_size: Option<u32>,
+    pub boot_only: bool,
+    pub validation: ValidationOptions,
+}
+
+fn verify_single_descriptor(
+    opts: &VerifyOptions<'_>,
+    stream_offset: usize,
+    inferred_offset: Option<u32>,
+    inferred_image: Option<&[u8]>,
+    verifier: &HostDescriptorVerifier<'_>,
+    krr_trust_mode: Option<KrrTrustMode>,
+) -> ImgDescResult<VerificationReport> {
+    let effective_flash_size = match opts.flash_size.or(opts.validation.flash_size) {
+        Some(fs) => Some(fs),
+        None => match inferred_image {
+            Some(img) => Some(u32::try_from(img.len()).map_err(|_| {
+                ImgDescError::InvalidConfig("Flash image size exceeds u32::MAX (4 GiB)".to_string())
+            })?),
+            None => None,
+        },
+    };
+    let effective_offset = inferred_offset.or(opts.validation.expected_descriptor_offset);
+    let validation = opts
+        .validation
+        .with_offsets(effective_offset, effective_flash_size);
+    let validator = HostStructureValidator {
+        options: validation,
+    };
+
+    let scope = if opts.boot_only {
+        MeasurementScope::BootImmediateOnly
+    } else {
+        MeasurementScope::All
+    };
+
+    let hasher = inferred_image.map(SliceRegionHasher);
+    with_dynamic_streaming_buffers(
+        opts.file_bytes,
+        stream_offset,
+        |source, imgd_buf, work_buf, sigc_spans| {
+            let (imgd, sigc_count, verified_info) = verify_descriptor_streaming(
+                source,
+                stream_offset,
+                &validator,
+                verifier,
+                hasher.as_ref().map(|h| (h, scope)),
+                imgd_buf,
+                work_buf,
+                sigc_spans,
+            )?;
+            let vers = imgd.version().ok_or(ValidationError::MissingVersion)?;
+            let (vendor, _) = format_fixed_name_lossless(&vers.data.image_vendor.name);
+            let (family, _) = format_fixed_name_lossless(&vers.data.image_family.name);
+            let total_measurement_groups = imgd.measurement().count();
+            Ok(VerificationReport {
+                vendor,
+                family,
+                descriptor_offset: imgd.data.descriptor_offset,
+                imgd_digest: verified_info.imgd_digest,
+                sigc_count,
+                krr_trust_mode,
+                verified_sigc_index: verified_info.sigc_idx,
+                verified_key_index: verified_info.key_index,
+                measurement_groups_verified: verified_info.verified_measurement_groups,
+                total_measurement_groups,
+                measurements_hashed: hasher.is_some(),
+                measurement_scope: scope,
+            })
+        },
+    )
+    .map_err(ImgDescError::Validation)
+}
+
+/// Evaluates scanned flash candidates in priority order, stopping immediately if a
+/// structurally and cryptographically valid `IMGC` fails measurement verification
+/// (`RegionHashMismatch`) so tampered slot 0 can never fall back to a later slot.
+fn verify_scanned_candidates(
+    candidates: &[ScannedCandidate<'_>],
+    opts: &VerifyOptions<'_>,
+    verifier: &HostDescriptorVerifier<'_>,
+    krr_trust_mode: Option<KrrTrustMode>,
+) -> ImgDescResult<Option<VerificationReport>> {
+    let mut first_err: Option<ImgDescError> = None;
+    for cand in candidates {
+        let found_off_u32 = u32::try_from(cand.offset).map_err(|_| {
+            ImgDescError::InvalidConfig("Scanned descriptor offset exceeds u32::MAX".to_string())
+        })?;
+        match verify_single_descriptor(
+            opts,
+            cand.offset,
+            Some(found_off_u32),
+            opts.image_bytes.or(Some(opts.file_bytes)),
+            verifier,
+            krr_trust_mode,
+        ) {
+            Ok(report) => return Ok(Some(report)),
+            Err(single_err) => {
+                // If an IMGC passed structural + cryptographic (+ KRR) verification and failed
+                // flash measurement hashing, abort immediately rather than falling through to
+                // another slot or decoy.
+                if cand.priority >= DescriptorPriority::SignedSubImgc
+                    && matches!(
+                        single_err,
+                        ImgDescError::Validation(ValidationError::RegionHashMismatch { .. })
+                    )
+                {
+                    return Err(single_err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(single_err);
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(None),
+    }
+}
+
+/// Executes full structural, cryptographic, optional KRR, and optional region hash verification.
+pub fn verify_imgdesc_bytes(opts: &VerifyOptions<'_>) -> ImgDescResult<VerificationReport> {
+    if opts.expected_rotr_fingerprint.is_some() && opts.krr_bytes.is_none() {
+        return Err(ImgDescError::InvalidConfig(
+            "expected_rotr_fingerprint requires krr_bytes".to_string(),
+        ));
+    }
+    let verified_krr = opts
+        .krr_bytes
+        .map(|krr| parse_and_verify_krr_with_pin(krr, opts.expected_rotr_fingerprint.as_ref()))
+        .transpose()?;
+    let krot_item = verified_krr.as_ref().map(VerifiedKrr::krot).transpose()?;
+    let krr_trust_mode = verified_krr.as_ref().map(VerifiedKrr::trust_mode);
+    let verifier = HostDescriptorVerifier { krot_item };
+
+    // 1. Explicit `--offset`: bypass quick-extractor pre-filtering and invoke streaming
+    //    verification directly. If offset == 0 and `file_bytes` is an exact standalone
+    //    container with no `--image`, treat it as standalone rather than a flash image.
+    if let Some(off) = opts.offset {
+        let start = off as usize;
+        if start >= opts.file_bytes.len() {
+            return Err(ImgDescError::InvalidConfig(format!(
+                "Offset 0x{off:x} exceeds file length"
+            )));
+        }
+        let is_exact_standalone = off == 0
+            && opts.image_bytes.is_none()
+            && try_extract_imgc_or_imgd_at(opts.file_bytes)
+                .is_some_and(|extracted| extracted.len() == opts.file_bytes.len());
+        let (inferred_offset, inferred_image) = if is_exact_standalone {
+            (None, None)
+        } else {
+            (Some(off), opts.image_bytes.or(Some(opts.file_bytes)))
+        };
+        return verify_single_descriptor(
+            opts,
+            start,
+            inferred_offset,
+            inferred_image,
+            &verifier,
+            krr_trust_mode,
+        );
+    }
+
+    // 2. Standalone exact IMGC/IMGD file:
+    if let Some(extracted) = try_extract_imgc_or_imgd_at(opts.file_bytes)
+        && extracted.len() == opts.file_bytes.len()
+    {
+        return verify_single_descriptor(
+            opts,
+            0,
+            None,
+            opts.image_bytes,
+            &verifier,
+            krr_trust_mode,
+        );
+    }
+
+    // 3. Full flash image auto-scan: collect structurally valid candidates bound to their
+    //    flash offsets (using permissive size/alignment rules so real descriptors that violate
+    //    strict options like `max_imgd_bytes` still surface their exact ValidationError), then
+    //    verify candidates in strict priority order (aligned primary IMGC ahead of unaligned
+    //    primary IMGC ahead of subordinate/unsigned).
+    let mut scan_validation = ValidationOptions::permissive();
+    scan_validation.allow_sub_image_descriptor = opts.validation.allow_sub_image_descriptor;
+    scan_validation.flash_size = match opts.flash_size.or(opts.validation.flash_size) {
+        Some(fs) => Some(fs),
+        None => {
+            let img = opts.image_bytes.unwrap_or(opts.file_bytes);
+            Some(u32::try_from(img.len()).map_err(|_| {
+                ImgDescError::InvalidConfig("Flash image size exceeds u32::MAX (4 GiB)".to_string())
+            })?)
+        }
+    };
+    let scan_step = (opts
+        .validation
+        .descriptor_alignment
+        .min(opts.validation.region_alignment) as usize)
+        .max(4);
+    let primary_align = opts.validation.descriptor_alignment;
+
+    let candidates =
+        collect_flash_candidates(opts.file_bytes, scan_step, &scan_validation, primary_align);
+    let aligned_err = match verify_scanned_candidates(&candidates, opts, &verifier, krr_trust_mode)
+    {
+        Ok(Some(report)) => return Ok(report),
+        Ok(None) => None,
+        Err(single_err) => {
+            if matches!(
+                single_err,
+                ImgDescError::Validation(ValidationError::RegionHashMismatch { .. })
+            ) {
+                return Err(single_err);
+            }
+            Some(single_err)
+        }
+    };
+
+    // Only run the full 4-byte scan for subordinate descriptors when explicitly enabled AND
+    // no aligned primary IMGC verified (or failed measurement hashing).
+    if opts.validation.allow_sub_image_descriptor && scan_step > 4 {
+        let mut sub_only_validation = scan_validation;
+        sub_only_validation.allow_sub_image_descriptor = true;
+        let sub_candidates: Vec<_> =
+            collect_flash_candidates(opts.file_bytes, 4, &sub_only_validation, primary_align)
+                .into_iter()
+                .filter(|cand| {
+                    cand.priority == DescriptorPriority::SignedSubImgc
+                        && !candidates.iter().any(|c| c.offset == cand.offset)
+                })
+                .collect();
+        if !sub_candidates.is_empty() {
+            match verify_scanned_candidates(&sub_candidates, opts, &verifier, krr_trust_mode) {
+                Ok(Some(report)) => return Ok(report),
+                Ok(None) => {}
+                Err(err) => {
+                    if matches!(
+                        err,
+                        ImgDescError::Validation(ValidationError::RegionHashMismatch { .. })
+                    ) {
+                        return Err(err);
+                    }
+                    return Err(aligned_err.unwrap_or(err));
+                }
+            }
+        }
+    }
+
+    if let Some(err) = aligned_err {
+        return Err(err);
+    }
+
+    Err(ImgDescError::Tlv(format!(
+        "No valid ImageDescriptor (IMGC/IMGD) found at any 0x{scan_step:x}-byte boundary in {} bytes",
+        opts.file_bytes.len()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +1025,108 @@ mod tests {
     use crate::crypto::sha256;
     use crate::crypto::sha384;
     use openprot_tlv::TlvBuilder;
+    use proto::imgdesc::ImageDescriptorContainerExt;
+
+    type TestRegionSpec<'a> = (&'a [u8; 8], u32, u32, u32, bool, bool);
+
+    fn build_signed_primary_imgc(
+        desc_offset: u32,
+        regions: &[TestRegionSpec<'_>],
+        flash: Option<&[u8]>,
+        ec_seed: u8,
+        mldsa_seed: u8,
+    ) -> Vec<u8> {
+        let mut imgd_buf = vec![0u32; 512];
+        let (imgd_data, mut imgd) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut imgd_buf).unwrap();
+        imgd_data.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd_data.descriptor_offset = desc_offset;
+        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
+        vers.security_version = 1;
+        vers.image_vendor.name = *b"GOOGLE\0\0";
+        vers.image_family.name = *b"TESTFAM\0";
+        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
+
+        let mut measured_groups = Vec::new();
+        for &(name, off, size, group, measure, wp) in regions {
+            let reg = imgd.add::<proto::imgdesc::Region>().unwrap();
+            reg.name = *name;
+            reg.offset = off;
+            reg.size = size;
+            reg.measurement_group = group;
+            reg.version = 1;
+            reg.flags = proto::imgdesc::RegionFlags::new()
+                .with_measure(measure)
+                .with_write_protect(wp);
+            if measure && !measured_groups.contains(&group) {
+                measured_groups.push(group);
+            }
+        }
+        if let Some(img) = flash {
+            for group in measured_groups {
+                let mut slices = Vec::new();
+                for &(_, off, size, g, measure, _) in regions {
+                    if measure && g == group {
+                        slices.push(&img[off as usize..(off + size) as usize]);
+                    }
+                }
+                let digest = hash_slices(HashAlgorithm::Sha2_256, &slices).unwrap();
+                imgd.add_in::<proto::imgdesc::Measurement, _>(|m, mb| {
+                    m.measurement_group = group;
+                    let d = mb.add::<proto::crypto::Sha2_256Digest>()?;
+                    d.data = digest.as_slice().try_into().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        let imgd_bytes = imgd.finish().into_bytes(&imgd_buf).unwrap().to_vec();
+
+        let mut ec_priv = [0u8; 48];
+        ec_priv[47] = ec_seed;
+        let mldsa_seed_arr = [mldsa_seed; 32];
+        let imgd_sha384 = sha384(&imgd_bytes).unwrap();
+        let ((r_le, s_le), (x_le, y_le)) = p384_sign(&ec_priv, &imgd_sha384).unwrap();
+        let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(&mldsa_seed_arr, &imgd_bytes).unwrap();
+
+        let mut imgc_buf = vec![0u32; 2048];
+        let (_, mut imgc) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptorContainer>(&mut imgc_buf).unwrap();
+        let imgd_tlv = TlvData::overlay_bytes(&imgd_bytes).unwrap();
+        let imgd_item = imgd_tlv
+            .iter::<proto::imgdesc::ImageDescriptor>()
+            .next()
+            .unwrap();
+        imgc.add_copy(&imgd_item).unwrap();
+        imgc.add_in::<proto::crypto::SignatureContainer, _>(|_, sigc| {
+            sigc.add_in::<proto::crypto::PublicKey, _>(|pk, pkey| {
+                pk.key_domain = proto::crypto::KeyDomain::PAYLOAD_PROD;
+                let mat = pkey.add::<proto::crypto::HybridP384MlDsa44PublicMaterial>()?;
+                mat.x = core::array::from_fn(|i| {
+                    u32::from_le_bytes(x_le[4 * i..4 * i + 4].try_into().unwrap())
+                });
+                mat.y = core::array::from_fn(|i| {
+                    u32::from_le_bytes(y_le[4 * i..4 * i + 4].try_into().unwrap())
+                });
+                mat.mldsa = mldsa_pk;
+                Ok(())
+            })?;
+            sigc.add_in::<proto::crypto::Signature, _>(|_, sign| {
+                let sig = sign.add::<proto::crypto::HybridP384MlDsa44Signature>()?;
+                sig.r = core::array::from_fn(|i| {
+                    u32::from_le_bytes(r_le[4 * i..4 * i + 4].try_into().unwrap())
+                });
+                sig.s = core::array::from_fn(|i| {
+                    u32::from_le_bytes(s_le[4 * i..4 * i + 4].try_into().unwrap())
+                });
+                sig.mldsa = mldsa_sig;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        imgc.finish().into_bytes(&imgc_buf).unwrap().to_vec()
+    }
 
     #[test]
     fn test_host_crypto_p384_mldsa44_and_sha384() {
@@ -1247,5 +1681,323 @@ mod tests {
             bad_imgc_words.push(u32::from_le_bytes(*chunk));
         }
         assert!(try_extract_imgc_or_imgd_at(bad_imgc_words.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn test_standalone_preserves_caller_validation_offset_and_flash_size() {
+        let imgc_bytes = build_signed_primary_imgc(
+            0x0002_0000,
+            &[(b"IMGDESC\0", 0x0002_0000, 0x0001_0000, 0, false, true)],
+            None,
+            17,
+            0x44,
+        );
+        // Caller specifies expected_descriptor_offset = 0x1_0000 via opts.validation: must fail!
+        let err = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &imgc_bytes,
+            image_bytes: None,
+            krr_bytes: None,
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::for_flash(0x0001_0000, 0x0040_0000),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("DescriptorOffsetMismatch"),
+            "{err:?}"
+        );
+
+        // Matching offset + out-of-bounds flash_size in opts.validation must also fail!
+        let err_oob = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &imgc_bytes,
+            image_bytes: None,
+            krr_bytes: None,
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::for_flash(0x0002_0000, 0x0002_8000),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err_oob:?}").contains("RegionOutOfBounds"),
+            "{err_oob:?}"
+        );
+    }
+
+    #[test]
+    fn test_autoscan_aborts_on_slot0_tamper_and_prioritizes_aligned_primary_over_decoy() {
+        let mut flash = vec![0xFFu8; 0x3_0000];
+        flash[0x0000..0x1_0000].fill(0x41);
+
+        // Slot 0 at 0x1_0000 measures 0x0000..0x1_0000.
+        let slot0_imgc = build_signed_primary_imgc(
+            0x0001_0000,
+            &[
+                (b"RO_BOOT\0", 0x0000_0000, 0x0001_0000, 1, true, true),
+                (b"IMGDESC\0", 0x0001_0000, 0x0001_0000, 0, false, true),
+            ],
+            Some(&flash),
+            21,
+            0x51,
+        );
+        // Slot 1 at 0x2_0000 only declares an unmeasured region at 0x2_0000..0x3_0000.
+        let slot1_imgc = build_signed_primary_imgc(
+            0x0002_0000,
+            &[(b"IMGDESC\0", 0x0002_0000, 0x0001_0000, 0, false, true)],
+            Some(&flash),
+            22,
+            0x52,
+        );
+
+        flash[0x1_0000..0x1_0000 + slot0_imgc.len()].copy_from_slice(&slot0_imgc);
+        flash[0x2_0000..0x2_0000 + slot1_imgc.len()].copy_from_slice(&slot1_imgc);
+
+        // Tamper with measured RO_BOOT at 0x0000: auto-scan MUST fail with RegionHashMismatch
+        // instead of falling through to slot 1!
+        let mut tampered_flash = flash.clone();
+        tampered_flash[0x0010] ^= 0xFF;
+        let err = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &tampered_flash,
+            image_bytes: None,
+            krr_bytes: None,
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::default(),
+        })
+        .unwrap_err();
+        assert!(format!("{err:?}").contains("RegionHashMismatch"), "{err:?}");
+
+        // Place an unaligned 4 KiB decoy IMGC at 0x0000_1000 ahead of the real 64 KiB
+        // descriptor at 0x0001_0000: real 64 KiB primary must run first and report
+        // RegionHashMismatch (never masked by decoy's alignment failure).
+        let decoy_imgc = build_signed_primary_imgc(
+            0x0000_1000,
+            &[(b"DECOY\0\0\0", 0x0000_1000, 0x0000_2000, 0, false, false)],
+            None,
+            25,
+            0x55,
+        );
+        let mut decoy_flash = tampered_flash;
+        decoy_flash[0x1000..0x1000 + decoy_imgc.len()].copy_from_slice(&decoy_imgc);
+        let decoy_err = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &decoy_flash,
+            image_bytes: None,
+            krr_bytes: None,
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::default(),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{decoy_err:?}").contains("RegionHashMismatch"),
+            "{decoy_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_verify_imgdesc_bytes_m4p3_with_sha384_kfip_and_iddg() {
+        let imgc_bytes = build_signed_primary_imgc(
+            0x0001_0000,
+            &[(b"IMGDESC\0", 0x0001_0000, 0x0001_0000, 0, false, true)],
+            None,
+            23,
+            0x7A,
+        );
+        let imgc_tlv = TlvData::overlay_bytes(&imgc_bytes).unwrap();
+        let imgc = imgc_tlv
+            .iter::<proto::imgdesc::ImageDescriptorContainer>()
+            .next()
+            .unwrap();
+        let imgd = imgc.descriptor().unwrap();
+        let imgd_sha384 = sha384(imgd.container.as_bytes()).unwrap();
+        let pkey = imgc.signature().next().unwrap().public_key().unwrap();
+        let km = pkey.key_material().unwrap();
+        let kfip_sha384 = sha384(openprot_imgdesc::pkey_material_bytes(&km)).unwrap();
+
+        // Build a KROT with Sha2_384 KFIP for M4P3:
+        let krot_kfip_proto = protobuf::proto!(key_rotation_rust_proto::Descriptor {
+            version: 2,
+            image_vendor: identity_rust_proto::ImageVendor { name: "GOOGLE" },
+            image_family: identity_rust_proto::ImageFamily { name: "TESTFAM" },
+            fingerprint: [crypto_rust_proto::KeyFingerprint {
+                key_domain: crypto_rust_proto::KeyDomain::PayloadProd,
+                hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44Fingerprint {
+                    sha2_384: crypto_rust_proto::Sha2_384Digest {
+                        data: kfip_sha384.to_vec(),
+                    },
+                },
+            }],
+        });
+        let krot_kfip_words = openprot_tlv_proto_conv::message_to_tlv(
+            key_rotation_descriptor::descriptor_set(),
+            &krot_kfip_proto,
+        )
+        .unwrap();
+        let kfip_report = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &imgc_bytes,
+            image_bytes: None,
+            krr_bytes: Some(krot_kfip_words.as_bytes()),
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::default(),
+        })
+        .unwrap();
+        assert_eq!(kfip_report.krr_trust_mode, Some(KrrTrustMode::KrotUnsigned));
+        assert_eq!(kfip_report.verified_key_index, 0);
+        assert!(
+            kfip_report.to_string().contains("UNSIGNED"),
+            "{kfip_report}"
+        );
+
+        // Build a KROT with Sha2_384 IDDG (no KFIP):
+        let krot_iddg_proto = protobuf::proto!(key_rotation_rust_proto::Descriptor {
+            version: 2,
+            image_vendor: identity_rust_proto::ImageVendor { name: "GOOGLE" },
+            image_family: identity_rust_proto::ImageFamily { name: "TESTFAM" },
+            img_descriptor_digest: [key_rotation_rust_proto::ImgDescriptorDigest {
+                sha2_384: crypto_rust_proto::Sha2_384Digest {
+                    data: imgd_sha384.to_vec(),
+                },
+            }],
+        });
+        let krot_iddg_words = openprot_tlv_proto_conv::message_to_tlv(
+            key_rotation_descriptor::descriptor_set(),
+            &krot_iddg_proto,
+        )
+        .unwrap();
+        let iddg_report = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &imgc_bytes,
+            image_bytes: None,
+            krr_bytes: Some(krot_iddg_words.as_bytes()),
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: ValidationOptions::default(),
+        })
+        .unwrap();
+        assert_eq!(iddg_report.krr_trust_mode, Some(KrrTrustMode::KrotUnsigned));
+        assert_eq!(iddg_report.verified_key_index, u16::MAX);
+    }
+
+    #[test]
+    fn test_autoscan_4b_sub_descriptor_region_hash_mismatch_not_masked_by_aligned_err() {
+        let mut flash = vec![0xFFu8; 0x3_0000];
+        flash[0x0000..0x1000].fill(0x41);
+
+        // Place an aligned primary IMGC at 0x1_0000 whose signature is tampered, so the
+        // aligned pass records `aligned_err = InvalidEcdsaSignature`.
+        let mut bad_primary = build_signed_primary_imgc(
+            0x0001_0000,
+            &[(b"IMGDESC\0", 0x0001_0000, 0x0001_0000, 0, false, true)],
+            None,
+            31,
+            0x61,
+        );
+        // Flip the last byte inside the SIGC payload (ML-DSA or EC signature bytes).
+        let last_idx = bad_primary.len() - 1;
+        bad_primary[last_idx] ^= 0xFF;
+        flash[0x1_0000..0x1_0000 + bad_primary.len()].copy_from_slice(&bad_primary);
+
+        // Build a cryptographically valid 4-byte-aligned SubImgDescriptor at 0x2004 measuring
+        // [0x0000..0x1000], then tamper with [0x0000..0x1000].
+        let mut imgd_buf = vec![0u32; 512];
+        let (imgd_data, mut imgd) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut imgd_buf).unwrap();
+        imgd_data.identifier = *SUB_IMG_DESCRIPTOR_MAGIC;
+        imgd_data.descriptor_offset = 0x0000_2004;
+        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
+        vers.security_version = 1;
+        vers.image_vendor.name = *b"GOOGLE\0\0";
+        vers.image_family.name = *b"SUBFAM\0\0";
+        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
+        let r0 = imgd.add::<proto::imgdesc::Region>().unwrap();
+        r0.name = *b"SUBCODE\0";
+        r0.offset = 0x0000_0000;
+        r0.size = 0x0000_1000;
+        r0.measurement_group = 1;
+        r0.version = 1;
+        r0.flags = proto::imgdesc::RegionFlags::new().with_measure(true);
+        let r1 = imgd.add::<proto::imgdesc::Region>().unwrap();
+        r1.name = *b"SUBDESC\0";
+        r1.offset = 0x0000_2000;
+        r1.size = 0x0000_2000;
+        r1.version = 1;
+        let digest = sha256(&flash[0x0000..0x1000]);
+        imgd.add_in::<proto::imgdesc::Measurement, _>(|m, mb| {
+            m.measurement_group = 1;
+            let d = mb.add::<proto::crypto::Sha2_256Digest>()?;
+            d.data = digest;
+            Ok(())
+        })
+        .unwrap();
+        let sub_imgd_bytes = imgd.finish().into_bytes(&imgd_buf).unwrap().to_vec();
+        let (pk, sig) = mldsa44_sign_imgd(&[0x62u8; 32], &sub_imgd_bytes).unwrap();
+        let mut sub_imgc_buf = vec![0u32; 2048];
+        let (_, mut sub_imgc) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptorContainer>(&mut sub_imgc_buf).unwrap();
+        let sub_imgd_tlv = TlvData::overlay_bytes(&sub_imgd_bytes).unwrap();
+        let sub_imgd_item = sub_imgd_tlv
+            .iter::<proto::imgdesc::ImageDescriptor>()
+            .next()
+            .unwrap();
+        sub_imgc.add_copy(&sub_imgd_item).unwrap();
+        sub_imgc
+            .add_in::<proto::crypto::SignatureContainer, _>(|_, sigc| {
+                sigc.add_in::<proto::crypto::PublicKey, _>(|p, pkey| {
+                    p.key_domain = proto::crypto::KeyDomain::PAYLOAD_PROD;
+                    let mat = pkey.add::<proto::crypto::MlDsa44PublicMaterial>()?;
+                    mat.mldsa = pk;
+                    Ok(())
+                })?;
+                sigc.add_in::<proto::crypto::Signature, _>(|_, sign| {
+                    let s = sign.add::<proto::crypto::MlDsa44Signature>()?;
+                    s.mldsa = sig;
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let sub_imgc_bytes = sub_imgc
+            .finish()
+            .into_bytes(&sub_imgc_buf)
+            .unwrap()
+            .to_vec();
+        flash[0x2004..0x2004 + sub_imgc_bytes.len()].copy_from_slice(&sub_imgc_bytes);
+
+        // Tamper measured SUBCODE region: 4-byte fallback must surface RegionHashMismatch
+        // rather than masking it behind the aligned candidate's signature failure.
+        flash[0x0010] ^= 0xFF;
+        let opts = ValidationOptions {
+            allow_sub_image_descriptor: true,
+            ..ValidationOptions::default()
+        };
+        let err = verify_imgdesc_bytes(&VerifyOptions {
+            file_bytes: &flash,
+            image_bytes: None,
+            krr_bytes: None,
+            expected_rotr_fingerprint: None,
+            offset: None,
+            flash_size: None,
+            boot_only: false,
+            validation: opts,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImgDescError::Validation(ValidationError::RegionHashMismatch { group: 1 })
+            ),
+            "expected RegionHashMismatch from 4-byte fallback, got: {err:?}"
+        );
     }
 }
