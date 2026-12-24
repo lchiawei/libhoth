@@ -19,14 +19,21 @@ use crate::builder::parse_digest32;
 use crate::crypto::parse_mldsa44_public_key;
 use crate::crypto::to_hex;
 use crate::imgdesc::ImgDescBuilder;
+use crate::imgdesc::VerifyOptions;
 use crate::imgdesc::config::NumberOrHex;
+use crate::imgdesc::export_imgdesc_json_config;
+use crate::imgdesc::scan_flash_for_imgdesc;
+use crate::imgdesc::try_extract_imgc_or_imgd_at;
+use crate::imgdesc::verify_imgdesc_bytes;
 use crate::inspect::inspect_file;
 use crate::signature::HybridSignatureFiles;
 use crate::signature::SignedRecordBuilder;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use anyhow::ensure;
 use argh::FromArgs;
+use openprot_imgdesc::ValidationOptions;
 use std::path::Path;
 
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
@@ -68,6 +75,18 @@ pub struct InspectArgs {
     /// path to the binary record file.
     #[argh(positional)]
     pub file: String,
+
+    /// optional byte offset into the file where the TLV container begins (hex 0x... or decimal).
+    #[argh(option)]
+    pub offset: Option<String>,
+
+    /// scan 4 KiB flash sector boundaries to locate an ImageDescriptor (IMGC / IMGD).
+    #[argh(switch)]
+    pub scan_flash: bool,
+
+    /// output format: "text" (default) or "json" (reconstructable ImageDescriptor JSON config).
+    #[argh(option)]
+    pub format: Option<String>,
 }
 
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
@@ -130,9 +149,37 @@ pub fn handle_build(args: BuildArgs) -> Result<String> {
 }
 
 pub fn handle_inspect(args: InspectArgs) -> Result<String> {
-    let record_bytes =
+    ensure!(
+        !(args.offset.is_some() && args.scan_flash),
+        "--offset and --scan-flash cannot be used together"
+    );
+    let file_bytes =
         std::fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file))?;
-    inspect_file(&record_bytes).with_context(|| format!("Failed to inspect {}", args.file))
+    let target_bytes: &[u8] = if let Some(off_str) = &args.offset {
+        let off = usize::try_from(NumberOrHex::parse_str(off_str).context("Invalid --offset")?)
+            .context("--offset exceeds platform address space")?;
+        let tail = file_bytes
+            .get(off..)
+            .with_context(|| format!("Offset 0x{off:x} exceeds length of {}", args.file))?;
+        try_extract_imgc_or_imgd_at(tail).unwrap_or(tail)
+    } else if args.scan_flash {
+        let (_, found) = scan_flash_for_imgdesc(&file_bytes)?;
+        found
+    } else {
+        &file_bytes
+    };
+
+    match args.format.as_deref().unwrap_or("text") {
+        "text" => {
+            inspect_file(target_bytes).with_context(|| format!("Failed to inspect {}", args.file))
+        }
+        "json" => {
+            let cfg = export_imgdesc_json_config(target_bytes)
+                .with_context(|| format!("Failed to export JSON config from {}", args.file))?;
+            serde_json::to_string_pretty(&cfg).context("Failed to serialize JSON config")
+        }
+        other => bail!("Unsupported --format '{other}'; expected 'text' or 'json'"),
+    }
 }
 
 pub fn handle_sign(args: SignArgs) -> Result<String> {
@@ -193,6 +240,7 @@ pub struct ImgDescArgs {
 #[argh(subcommand)]
 pub enum ImgDescCommands {
     Prepare(ImgDescPrepareArgs),
+    Verify(ImgDescVerifyArgs),
 }
 
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
@@ -252,9 +300,69 @@ pub struct ImgDescPrepareArgs {
     pub allow_non_ascii_names: bool,
 }
 
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand, name = "verify")]
+/// Verify an ImageDescriptorContainer (IMGC) or full flash image structurally, cryptographically, and against region hashes / KRR.
+pub struct ImgDescVerifyArgs {
+    /// path to the signed IMGC file or full flash image binary.
+    #[argh(positional)]
+    pub file: String,
+
+    /// optional path to the flash image file (when <file> is a standalone IMGC).
+    #[argh(option)]
+    pub image: Option<String>,
+
+    /// optional byte offset of the descriptor inside <file> (hex 0x... or decimal).
+    #[argh(option)]
+    pub offset: Option<String>,
+
+    /// optional path to a Key Rotation Record (KRSD / KRSL / KROT) to authorize signing keys or pin digest.
+    /// Note: KRSD requires KeyDomain::ROTR signatures (use --expected-rotr-fingerprint to pin a trusted ROTR key);
+    /// KRSL's hardware KMAC256 seal is NOT verified on host.
+    #[argh(option)]
+    pub krr: Option<String>,
+
+    /// optional expected SHA2-256 hex fingerprint of the ROTR signing key in a KRSD file.
+    #[argh(option)]
+    pub expected_rotr_fingerprint: Option<String>,
+
+    /// optional total flash size in bytes (hex 0x... or decimal) for region bounds checking.
+    #[argh(option)]
+    pub flash_size: Option<String>,
+
+    /// verify only boot-critical measurement groups (!measure_deferred).
+    #[argh(switch)]
+    pub boot_only: bool,
+
+    /// optional primary descriptor offset alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub descriptor_alignment: Option<String>,
+
+    /// optional region offset and size alignment in bytes (default 0x1000 = 4 KiB).
+    #[argh(option)]
+    pub region_alignment: Option<String>,
+
+    /// optional write_protect region alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub write_protect_alignment: Option<String>,
+
+    /// optional maximum IMGD byte size limit (unconstrained by default; e.g. 2048 for Earl Grey).
+    #[argh(option)]
+    pub max_imgd_size: Option<String>,
+
+    /// allow non-ASCII 8-byte values in image_vendor, image_family, and region names.
+    #[argh(switch)]
+    pub allow_non_ascii_names: bool,
+
+    /// allow SubImgDescriptor identifiers in addition to primary ImageDescriptor.
+    #[argh(switch)]
+    pub allow_sub_image_descriptor: bool,
+}
+
 pub fn handle_imgdesc(args: ImgDescArgs) -> Result<String> {
     match args.command {
         ImgDescCommands::Prepare(prep_args) => handle_imgdesc_prepare(prep_args),
+        ImgDescCommands::Verify(verify_args) => handle_imgdesc_verify(verify_args),
     }
 }
 
@@ -380,6 +488,90 @@ pub fn handle_imgdesc_prepare(args: ImgDescPrepareArgs) -> Result<String> {
     }
 }
 
+fn read_opt_file(label: &str, path: Option<&str>) -> Result<Option<Vec<u8>>> {
+    match path {
+        Some(p) => {
+            Ok(Some(std::fs::read(p).with_context(|| {
+                format!("Failed to read {label} from {p}")
+            })?))
+        }
+        None => Ok(None),
+    }
+}
+
+fn build_validation_options(
+    descriptor_alignment: Option<&str>,
+    region_alignment: Option<&str>,
+    write_protect_alignment: Option<&str>,
+    max_imgd_size: Option<&str>,
+    allow_non_ascii_names: bool,
+    allow_sub_image_descriptor: bool,
+) -> Result<ValidationOptions> {
+    let mut validation = ValidationOptions::default();
+    if let Some(s) = descriptor_alignment {
+        validation.descriptor_alignment = parse_alignment_arg("--descriptor-alignment", s)?;
+    }
+    if let Some(s) = region_alignment {
+        validation.region_alignment = parse_alignment_arg("--region-alignment", s)?;
+    }
+    if let Some(s) = write_protect_alignment {
+        validation.write_protect_alignment = parse_alignment_arg("--write-protect-alignment", s)?;
+    }
+    if let Some(s) = max_imgd_size {
+        validation.max_imgd_bytes = Some(
+            usize::try_from(NumberOrHex::parse_str(s).context("Invalid --max-imgd-size")?)
+                .context("--max-imgd-size exceeds platform address space")?,
+        );
+    }
+    if allow_non_ascii_names {
+        validation.require_ascii_names = false;
+    }
+    if allow_sub_image_descriptor {
+        validation.allow_sub_image_descriptor = true;
+    }
+    Ok(validation)
+}
+
+pub fn handle_imgdesc_verify(args: ImgDescVerifyArgs) -> Result<String> {
+    let file_bytes =
+        std::fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file))?;
+    let image_bytes = read_opt_file("flash image", args.image.as_deref())?;
+    let krr_bytes = read_opt_file("KRR", args.krr.as_deref())?;
+    let expected_rotr_fingerprint = match &args.expected_rotr_fingerprint {
+        Some(hex) => Some(parse_digest32("Expected ROTR fingerprint", hex)?),
+        None => None,
+    };
+    let offset = match &args.offset {
+        Some(s) => Some(NumberOrHex::parse_str(s).context("Invalid --offset")?),
+        None => None,
+    };
+    let flash_size = match &args.flash_size {
+        Some(s) => Some(NumberOrHex::parse_str(s).context("Invalid --flash-size")?),
+        None => None,
+    };
+
+    let validation = build_validation_options(
+        args.descriptor_alignment.as_deref(),
+        args.region_alignment.as_deref(),
+        args.write_protect_alignment.as_deref(),
+        args.max_imgd_size.as_deref(),
+        args.allow_non_ascii_names,
+        args.allow_sub_image_descriptor,
+    )?;
+
+    let report = verify_imgdesc_bytes(&VerifyOptions {
+        file_bytes: &file_bytes,
+        image_bytes: image_bytes.as_deref(),
+        krr_bytes: krr_bytes.as_deref(),
+        expected_rotr_fingerprint,
+        offset,
+        flash_size,
+        boot_only: args.boot_only,
+        validation,
+    })?;
+    Ok(report.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,9 +620,25 @@ mod tests {
             _ => panic!("Expected Krr Sign subcommand"),
         }
 
-        let inspect = InspectArgs::from_args(&["inspect"], &["record.bin"])
-            .expect("Failed to parse 'inspect'");
+        let inspect = InspectArgs::from_args(
+            &["inspect"],
+            &["record.bin", "--scan-flash", "--format", "json"],
+        )
+        .expect("Failed to parse 'inspect'");
         assert_eq!(inspect.file, "record.bin");
+        assert!(inspect.scan_flash);
+        assert_eq!(inspect.format.as_deref(), Some("json"));
+
+        let imgdesc_verify =
+            ImgDescArgs::from_args(&["imgdesc"], &["verify", "flash.bin", "--boot-only"])
+                .expect("Failed to parse 'imgdesc verify'");
+        match imgdesc_verify.command {
+            ImgDescCommands::Verify(v) => {
+                assert_eq!(v.file, "flash.bin");
+                assert!(v.boot_only);
+            }
+            _ => panic!("Expected ImgDesc Verify subcommand"),
+        }
 
         let imgdesc_prep = ImgDescArgs::from_args(
             &["imgdesc"],
@@ -446,11 +654,15 @@ mod tests {
             ],
         )
         .expect("Failed to parse 'imgdesc prepare'");
-        let ImgDescCommands::Prepare(p) = imgdesc_prep.command;
-        assert_eq!(p.config, "layout.json");
-        assert_eq!(p.out.as_deref(), Some("imgd.unsigned"));
-        assert_eq!(p.out_digest.as_deref(), Some("imgd.sha256"));
-        assert_eq!(p.out_sha384_digest.as_deref(), Some("imgd.sha384"));
+        match imgdesc_prep.command {
+            ImgDescCommands::Prepare(p) => {
+                assert_eq!(p.config, "layout.json");
+                assert_eq!(p.out.as_deref(), Some("imgd.unsigned"));
+                assert_eq!(p.out_digest.as_deref(), Some("imgd.sha256"));
+                assert_eq!(p.out_sha384_digest.as_deref(), Some("imgd.sha384"));
+            }
+            _ => panic!("Expected ImgDesc Prepare subcommand"),
+        }
     }
 
     #[test]
