@@ -32,6 +32,11 @@ use openprot_imgdesc::parse_single_root;
 use openprot_imgdesc::validate_imgd_structure_with_options;
 use openprot_tlv::TlvItem;
 use openprot_tlv::TlvQuery;
+use proto::crypto::PublicKeyExt;
+use proto::crypto::PublicKeyKeyMaterial;
+use proto::crypto::SignatureContainerExt;
+use proto::crypto::SignatureExt;
+use proto::crypto::SignatureSignature;
 use proto::imgdesc::ImageDescriptorContainerExt;
 use proto::imgdesc::ImageDescriptorExt;
 use proto::imgdesc::ImageVersionExt;
@@ -436,6 +441,24 @@ pub fn parse_key_domain(s: &str) -> ImgDescResult<crypto_rust_proto::KeyDomain> 
     }
 }
 
+/// Formats a `crypto_tlv::KeyDomain` to its canonical `tlvtool` string (`prod`, `dev`, `test`,
+/// `bios_prod`, `bios_dev`, `rotr`, `authz_cmd`).
+pub fn format_key_domain(domain: proto::crypto::KeyDomain) -> ImgDescResult<String> {
+    match domain {
+        proto::crypto::KeyDomain::PAYLOAD_PROD => Ok("prod".to_string()),
+        proto::crypto::KeyDomain::PAYLOAD_DEV => Ok("dev".to_string()),
+        proto::crypto::KeyDomain::PAYLOAD_TEST => Ok("test".to_string()),
+        proto::crypto::KeyDomain::BIOS_PROD => Ok("bios_prod".to_string()),
+        proto::crypto::KeyDomain::BIOS_DEV => Ok("bios_dev".to_string()),
+        proto::crypto::KeyDomain::ROTR => Ok("rotr".to_string()),
+        proto::crypto::KeyDomain::AUTHZ_CMD => Ok("authz_cmd".to_string()),
+        _ => Err(ImgDescError::InvalidConfig(format!(
+            "Unsupported KeyDomain raw value: 0x{:08x}",
+            domain.0
+        ))),
+    }
+}
+
 /// Formats an 8-byte fixed identifier (`image_vendor`, `image_family`, `REGN.name`) losslessly,
 /// returning `(formatted_string, required_non_ascii)`.
 pub fn format_fixed_name_lossless(bytes: &[u8; 8]) -> (String, bool) {
@@ -453,6 +476,153 @@ pub fn format_fixed_name_lossless(bytes: &[u8; 8]) -> (String, bool) {
         return (utf8.to_string(), true);
     }
     (format!("hex:{}", to_hex(bytes)), true)
+}
+
+fn export_pkey_config(
+    pkey: &TlvItem<'_, proto::crypto::PublicKey>,
+) -> ImgDescResult<PublicKeyConfig> {
+    let key_domain = format_key_domain(pkey.data.key_domain)?;
+    match pkey
+        .key_material()
+        .ok_or_else(|| ImgDescError::Tlv("PublicKey is missing key material".to_string()))?
+    {
+        PublicKeyKeyMaterial::P256(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "P256".to_string(),
+            x_le: Some(to_hex(k.data.x.as_bytes())),
+            y_le: Some(to_hex(k.data.y.as_bytes())),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::P384(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "P384".to_string(),
+            x_le: Some(to_hex(k.data.x.as_bytes())),
+            y_le: Some(to_hex(k.data.y.as_bytes())),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::Mldsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "ML44".to_string(),
+            mldsa: Some(to_hex(&k.data.mldsa)),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::HybridP256Mldsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "M4P2".to_string(),
+            x_le: Some(to_hex(k.data.x.as_bytes())),
+            y_le: Some(to_hex(k.data.y.as_bytes())),
+            mldsa: Some(to_hex(&k.data.mldsa)),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::HybridP384Mldsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "M4P3".to_string(),
+            x_le: Some(to_hex(k.data.x.as_bytes())),
+            y_le: Some(to_hex(k.data.y.as_bytes())),
+            mldsa: Some(to_hex(&k.data.mldsa)),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::Slhdsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "SPX+".to_string(),
+            slhdsa: Some(to_hex(k.data.slhdsa.as_bytes())),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::HybridP256Slhdsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "H+S2".to_string(),
+            x_le: Some(to_hex(k.data.x.as_bytes())),
+            y_le: Some(to_hex(k.data.y.as_bytes())),
+            slhdsa: Some(to_hex(k.data.slhdsa.as_bytes())),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::HybridP384Slhdsa(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "H+S3".to_string(),
+            x_le: Some(to_hex(k.data.x.as_bytes())),
+            y_le: Some(to_hex(k.data.y.as_bytes())),
+            slhdsa: Some(to_hex(k.data.slhdsa.as_bytes())),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::Rsa2048(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "RSA2".to_string(),
+            modulus: Some(to_hex(&k.data.modulus)),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::Rsa3072(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "RSA3".to_string(),
+            modulus: Some(to_hex(&k.data.modulus)),
+            ..Default::default()
+        }),
+        PublicKeyKeyMaterial::Rsa4096(k) => Ok(PublicKeyConfig {
+            key_domain,
+            algorithm: "RSA4".to_string(),
+            modulus: Some(to_hex(&k.data.modulus)),
+            ..Default::default()
+        }),
+    }
+}
+
+fn export_signature_config(
+    sign: &TlvItem<'_, proto::crypto::Signature>,
+) -> ImgDescResult<SignatureDataConfig> {
+    match sign
+        .signature()
+        .ok_or_else(|| ImgDescError::Tlv("Signature is missing signature material".to_string()))?
+    {
+        SignatureSignature::P256(s) => Ok(SignatureDataConfig {
+            algorithm: "P256".to_string(),
+            r_le: Some(to_hex(s.data.r.as_bytes())),
+            s_le: Some(to_hex(s.data.s.as_bytes())),
+            ..Default::default()
+        }),
+        SignatureSignature::P384(s) => Ok(SignatureDataConfig {
+            algorithm: "P384".to_string(),
+            r_le: Some(to_hex(s.data.r.as_bytes())),
+            s_le: Some(to_hex(s.data.s.as_bytes())),
+            ..Default::default()
+        }),
+        SignatureSignature::Mldsa(s) => Ok(SignatureDataConfig {
+            algorithm: "ML44".to_string(),
+            mldsa: Some(to_hex(&s.data.mldsa)),
+            ..Default::default()
+        }),
+        SignatureSignature::HybridP256Mldsa(s) => Ok(SignatureDataConfig {
+            algorithm: "M4P2".to_string(),
+            r_le: Some(to_hex(s.data.r.as_bytes())),
+            s_le: Some(to_hex(s.data.s.as_bytes())),
+            mldsa: Some(to_hex(&s.data.mldsa)),
+            ..Default::default()
+        }),
+        SignatureSignature::HybridP384Mldsa(s) => Ok(SignatureDataConfig {
+            algorithm: "M4P3".to_string(),
+            r_le: Some(to_hex(s.data.r.as_bytes())),
+            s_le: Some(to_hex(s.data.s.as_bytes())),
+            mldsa: Some(to_hex(&s.data.mldsa)),
+            ..Default::default()
+        }),
+        SignatureSignature::Slhdsa(s) => Ok(SignatureDataConfig {
+            algorithm: "SPX+".to_string(),
+            slhdsa: Some(to_hex(s.data.slhdsa.as_bytes())),
+            ..Default::default()
+        }),
+        SignatureSignature::HybridP256Slhdsa(s) => Ok(SignatureDataConfig {
+            algorithm: "H+S2".to_string(),
+            r_le: Some(to_hex(s.data.r.as_bytes())),
+            s_le: Some(to_hex(s.data.s.as_bytes())),
+            slhdsa: Some(to_hex(s.data.slhdsa.as_bytes())),
+            ..Default::default()
+        }),
+        SignatureSignature::HybridP384Slhdsa(s) => Ok(SignatureDataConfig {
+            algorithm: "H+S3".to_string(),
+            r_le: Some(to_hex(s.data.r.as_bytes())),
+            s_le: Some(to_hex(s.data.s.as_bytes())),
+            slhdsa: Some(to_hex(s.data.slhdsa.as_bytes())),
+            ..Default::default()
+        }),
+    }
 }
 
 type ImgdAndSigcs<'a> = (
@@ -597,7 +767,7 @@ fn export_measurements(
 /// reconstruction (`tlvtool imgdesc build`).
 pub fn export_imgdesc_json_config(bytes: &[u8]) -> ImgDescResult<ImgDescConfig> {
     with_aligned_tlv_bytes(bytes, |aligned| {
-        let (imgd_item, _sigc_items) = extract_imgd_and_sigcs(aligned)?;
+        let (imgd_item, sigc_items) = extract_imgd_and_sigcs(aligned)?;
 
         let ident_bytes = &imgd_item.data.identifier;
         let ident_len = ident_bytes
@@ -632,12 +802,31 @@ pub fn export_imgdesc_json_config(bytes: &[u8]) -> ImgDescResult<ImgDescConfig> 
             vendor_non_ascii || family_non_ascii || exported_regions.non_ascii_names;
         let measurements = export_measurements(&imgd_item)?;
 
+        let mut public_keys = Vec::new();
+        for pk in imgd_item.public_key() {
+            public_keys.push(export_pkey_config(&pk)?);
+        }
+
         let target_watchdog = imgd_item.target_watchdog().map(|tw| TargetWatchdogConfig {
             initial_delay_seconds: tw.data.initial_delay_seconds,
             watchdog_timeout_seconds: tw.data.watchdog_timeout_seconds,
             hold_in_reset_microseconds: tw.data.hold_in_reset_microseconds,
             disarm_after_seconds: tw.data.disarm_after_seconds,
         });
+
+        let mut signatures = Vec::new();
+        for sigc in sigc_items {
+            let pkey = sigc
+                .public_key()
+                .ok_or_else(|| ImgDescError::Tlv("SIGC is missing PublicKey".to_string()))?;
+            let sign = sigc
+                .signature()
+                .ok_or_else(|| ImgDescError::Tlv("SIGC is missing Signature".to_string()))?;
+            signatures.push(SignatureContainerConfig {
+                public_key: export_pkey_config(&pkey)?,
+                signature: export_signature_config(&sign)?,
+            });
+        }
 
         Ok(ImgDescConfig {
             identifier,
@@ -658,9 +847,9 @@ pub fn export_imgdesc_json_config(bytes: &[u8]) -> ImgDescResult<ImgDescConfig> 
             },
             regions: exported_regions.regions,
             measurements,
-            public_keys: Vec::new(),
+            public_keys,
             target_watchdog,
-            signatures: Vec::new(),
+            signatures,
         })
     })
 }
@@ -668,6 +857,8 @@ pub fn export_imgdesc_json_config(bytes: &[u8]) -> ImgDescResult<ImgDescConfig> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use openprot_tlv::TlvBuilder;
 
     #[test]
     fn test_number_or_hex_parsing() {
@@ -707,6 +898,10 @@ mod tests {
         assert_eq!(
             parse_key_domain("ACMD").unwrap(),
             crypto_rust_proto::KeyDomain::AuthzCmd
+        );
+        assert_eq!(
+            format_key_domain(proto::crypto::KeyDomain::AUTHZ_CMD).unwrap(),
+            "authz_cmd"
         );
         assert!(parse_key_domain("unknown").is_err());
     }
@@ -781,42 +976,73 @@ mod tests {
     }
 
     #[test]
-    fn test_export_imgd_json_config_with_twch_and_unaligned_input() {
-        let mut buf = alloc::vec![0u32; 1024];
-        let (imgd_data, mut imgd) =
-            openprot_tlv::TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut buf).unwrap();
-        imgd_data.identifier = *IMG_DESCRIPTOR_MAGIC;
-        imgd_data.descriptor_offset = 0x0001_0000;
-        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
-        vers.security_version = 4;
-        vers.image_vendor.name = *b"GOOGLE\0\0";
-        vers.image_family.name = *b"TESTFAM\0";
-        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
-        vers.image_timestamp.lo = 1_760_000_000;
-        vers.image_timestamp.hi = 0;
+    fn test_export_imgdesc_json_config_with_twch_authz_cmd_and_unaligned_input() {
+        let mut buf = vec![0u32; 2048];
+        let (_, mut imgc) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptorContainer>(&mut buf).unwrap();
+        imgc.add_in::<proto::imgdesc::ImageDescriptor, _>(|imgd_data, imgd| {
+            imgd_data.identifier = *IMG_DESCRIPTOR_MAGIC;
+            imgd_data.descriptor_offset = 0x0001_0000;
+            let vers = imgd.add::<proto::imgdesc::PayloadVersion>()?;
+            vers.security_version = 4;
+            vers.image_vendor.name = *b"GOOGLE\0\0";
+            vers.image_family.name = *b"TESTFAM\0";
+            vers.image_domain = proto::imgdesc::ImageDomain::PROD;
+            vers.image_timestamp.lo = 1_760_000_000;
+            vers.image_timestamp.hi = 0;
 
-        let reg = imgd.add::<proto::imgdesc::Region>().unwrap();
-        reg.name = *b"IMGDESC\0";
-        reg.offset = 0x0001_0000;
-        reg.size = 0x0001_0000;
-        reg.measurement_group = 0;
-        reg.version = 1;
-        reg.flags = proto::imgdesc::RegionFlags::new().with_write_protect(true);
+            let reg = imgd.add::<proto::imgdesc::Region>()?;
+            reg.name = *b"IMGDESC\0";
+            reg.offset = 0x0001_0000;
+            reg.size = 0x0001_0000;
+            reg.measurement_group = 0;
+            reg.version = 1;
+            reg.flags = proto::imgdesc::RegionFlags::new().with_write_protect(true);
 
-        let twch = imgd.add::<proto::imgdesc::TargetWatchdog>().unwrap();
-        twch.initial_delay_seconds = 15;
-        twch.watchdog_timeout_seconds = 45;
-        twch.hold_in_reset_microseconds = 2500;
-        twch.disarm_after_seconds = 0;
-        let imgd_bytes = imgd.finish().into_bytes(&buf).unwrap().to_vec();
+            imgd.add_in::<proto::crypto::PublicKey, _>(|pk_data, pkey| {
+                pk_data.key_domain = proto::crypto::KeyDomain::AUTHZ_CMD;
+                let mat = pkey.add::<proto::crypto::MlDsa44PublicMaterial>()?;
+                mat.mldsa = [0x42; 1312];
+                Ok(())
+            })?;
+
+            let twch = imgd.add::<proto::imgdesc::TargetWatchdog>()?;
+            twch.initial_delay_seconds = 15;
+            twch.watchdog_timeout_seconds = 45;
+            twch.hold_in_reset_microseconds = 2500;
+            twch.disarm_after_seconds = 0;
+            Ok(())
+        })
+        .unwrap();
+        imgc.add_in::<proto::crypto::SignatureContainer, _>(|_, sigc| {
+            sigc.add_in::<proto::crypto::PublicKey, _>(|pk_data, pkey| {
+                pk_data.key_domain = proto::crypto::KeyDomain::PAYLOAD_PROD;
+                let mat = pkey.add::<proto::crypto::HybridP384MlDsa44PublicMaterial>()?;
+                mat.x = [0x1111_1111; 12];
+                mat.y = [0x2222_2222; 12];
+                mat.mldsa = [0x33; 1312];
+                Ok(())
+            })?;
+            sigc.add_in::<proto::crypto::Signature, _>(|_, sign| {
+                let sig = sign.add::<proto::crypto::HybridP384MlDsa44Signature>()?;
+                sig.r = [0x4444_4444; 12];
+                sig.s = [0x5555_5555; 12];
+                sig.mldsa = [0x66; 2420];
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let imgc_bytes = imgc.finish().into_bytes(&buf).unwrap().to_vec();
 
         // Feed a 1-byte-unaligned slice (&unaligned[1..]) to exercise with_aligned_tlv_bytes.
-        let mut unaligned = alloc::vec![0xA5u8];
-        unaligned.extend_from_slice(&imgd_bytes);
+        let mut unaligned = vec![0xA5u8];
+        unaligned.extend_from_slice(&imgc_bytes);
         let exported = export_imgdesc_json_config(&unaligned[1..]).unwrap();
         assert_eq!(exported.version.image_vendor, "GOOGLE");
         assert_eq!(exported.version.image_family, "TESTFAM");
-        assert_eq!(exported.version.image_domain, "PROD");
+        assert_eq!(exported.public_keys.len(), 1);
+        assert_eq!(exported.public_keys[0].key_domain, "authz_cmd");
         assert_eq!(
             exported.target_watchdog,
             Some(TargetWatchdogConfig {
@@ -825,6 +1051,17 @@ mod tests {
                 hold_in_reset_microseconds: 2500,
                 disarm_after_seconds: 0,
             })
+        );
+        assert_eq!(exported.signatures.len(), 1);
+        assert_eq!(exported.signatures[0].public_key.algorithm, "M4P3");
+        assert_eq!(exported.signatures[0].signature.algorithm, "M4P3");
+        assert_eq!(
+            exported.signatures[0].public_key.x_le.as_deref(),
+            Some("11".repeat(48).as_str())
+        );
+        assert_eq!(
+            exported.signatures[0].signature.r_le.as_deref(),
+            Some("44".repeat(48).as_str())
         );
     }
 }
