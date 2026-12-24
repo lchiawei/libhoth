@@ -27,6 +27,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//shared/openprot/proto:crypto_tlv",
+        "//shared/openprot/proto:imgdesc_tlv",
         "//shared/tlv",
         "//third_party:zerocopy",
     ],
@@ -37,7 +38,4 @@ rust_test(
     size = "small",
     crate = ":imgdesc",
     edition = "2024",
-    deps = [
-        "//shared/openprot/proto:imgdesc_tlv",
-    ],
 )

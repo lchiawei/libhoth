@@ -29,6 +29,9 @@ pub use validator::extract_ascii_name;
 pub use validator::for_each_child_exact;
 pub use validator::parse_single_root;
 pub use validator::parse_single_root_words;
+pub use validator::validate_meas_item;
+pub use validator::validate_vers_item;
+pub use validator::validate_vers_item_with_options;
 
 /// Fixed 16-byte identifier for a primary `ImageDescriptor` (`"ImageDescriptor\0"`).
 pub const IMG_DESCRIPTOR_MAGIC: &[u8; 16] = b"ImageDescriptor\0";
@@ -325,6 +328,10 @@ impl core::error::Error for ValidationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crypto_tlv::Sha2_256Digest;
+    use imgdesc_tlv::ImageDomain;
+    use imgdesc_tlv::Measurement;
+    use imgdesc_tlv::PayloadVersion;
     use imgdesc_tlv::Region;
     use openprot_tlv::TlvAny;
     use openprot_tlv::TlvData;
@@ -453,6 +460,72 @@ mod tests {
         assert_eq!(
             cast_exact_leaf::<Region>(&bad_regn_any).err(),
             Some(ValidationError::MalformedTlvStream)
+        );
+        // 6. Non-zero padding byte in IVER inside VERS:
+        let mut vers_words = [0u32; 13];
+        vers_words[0] = PayloadVersion::TAG;
+        vers_words[1] = 11; // 8 fixed + 3 IVER words
+        vers_words[3..5]
+            .as_mut_bytes()
+            .copy_from_slice(b"GOOGLE\0\0");
+        vers_words[5..7]
+            .as_mut_bytes()
+            .copy_from_slice(b"FAM1\0\0\0\0");
+        vers_words[7] = ImageDomain::PROD.0;
+        vers_words[10] = u32::from_le_bytes(*b"IVER");
+        vers_words[11] = 0x0100_0001; // 1 word, padding_bytes = 1
+        vers_words[12] = u32::from_le_bytes(*b"1.0X"); // trailing byte 'X' != 0
+        let vers_item = TlvData::overlay(&vers_words)
+            .iter::<PayloadVersion>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_vers_item(&vers_item),
+            Err(ValidationError::NonZeroPaddingBytes)
+        );
+        // Valid zero-padded IVER passes:
+        vers_words[12] = u32::from_le_bytes(*b"1.0\0");
+        let vers_ok = TlvData::overlay(&vers_words)
+            .iter::<PayloadVersion>()
+            .next()
+            .unwrap();
+        validate_vers_item(&vers_ok).unwrap();
+        // Invalid domain rejected:
+        vers_words[7] = ImageDomain::UNSPECIFIED.0;
+        let vers_bad_dom = TlvData::overlay(&vers_words)
+            .iter::<PayloadVersion>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_vers_item(&vers_bad_dom),
+            Err(ValidationError::InvalidImageDomain)
+        );
+        // 7. Multiple children inside oneof container (MEAS with 2 digests):
+        let mut meas_words = [0u32; 21];
+        meas_words[0] = Measurement::TAG;
+        meas_words[1] = 19; // 1 fixed + 9 + 9
+        meas_words[2] = 1; // group 1
+        meas_words[3] = Sha2_256Digest::TAG;
+        meas_words[4] = 8;
+        meas_words[13] = Sha2_256Digest::TAG;
+        meas_words[14] = 8;
+        let meas_item = TlvData::overlay(&meas_words)
+            .iter::<Measurement>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_meas_item(&meas_item),
+            Err(ValidationError::MalformedTlvStream)
+        );
+        // Missing digest rejected with MissingMeasurementDigest:
+        let empty_meas_words = [Measurement::TAG, 1, 7];
+        let empty_meas = TlvData::overlay(&empty_meas_words)
+            .iter::<Measurement>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            validate_meas_item(&empty_meas),
+            Err(ValidationError::MissingMeasurementDigest { group: 7 })
         );
     }
 

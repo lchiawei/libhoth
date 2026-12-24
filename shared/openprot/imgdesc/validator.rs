@@ -16,12 +16,24 @@
 //! `ImageDescriptorContainer` (`IMGC`) and `ImageDescriptor` (`IMGD`).
 
 use crate::ValidationError;
+use crypto_tlv::Sha2_256Digest;
+use crypto_tlv::Sha2_384Digest;
+use crypto_tlv::Sha2_512Digest;
+use crypto_tlv::Sha3_256Digest;
+use crypto_tlv::Sha3_384Digest;
+use crypto_tlv::Sha3_512Digest;
+use imgdesc_tlv::ImageDomain;
+use imgdesc_tlv::ImageVersion;
+use imgdesc_tlv::ImageVersionExt;
+use imgdesc_tlv::Measurement;
+use imgdesc_tlv::PayloadVersion;
 use openprot_tlv::TlvAny;
 use openprot_tlv::TlvData;
 use openprot_tlv::TlvHeader;
 use openprot_tlv::TlvItem;
 use openprot_tlv::TlvObject;
 use openprot_tlv::TlvQuery;
+use openprot_tlv::word_size_of;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
@@ -157,4 +169,127 @@ pub fn cast_exact_leaf<'a, T: TlvObject>(
         return Err(ValidationError::MalformedTlvStream);
     }
     Ok(typed)
+}
+
+/// Validates direct children of a oneof container in `extra`.
+///
+/// Calls `check_known` on each child; `Ok(true)` counts a known arm while `Ok(false)` validates
+/// the child as an unknown forward-compatible extension (capped at [`MAX_UNKNOWN_CHILDREN`]).
+/// Rejects more than one known arm and returns `(known_count, total_count)`.
+fn validate_oneof_children(
+    extra: &[u32],
+    mut check_known: impl FnMut(&TlvItem<'_, TlvAny>) -> Result<bool, ValidationError>,
+) -> Result<(usize, usize), ValidationError> {
+    let mut known_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut total_count = 0usize;
+    for_each_child_exact(extra, |child| {
+        total_count = total_count
+            .checked_add(1)
+            .ok_or(ValidationError::MalformedTlvStream)?;
+        if check_known(&child)? {
+            known_count = known_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedTlvStream)?;
+        } else {
+            unknown_count = unknown_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedTlvStream)?;
+            if unknown_count > MAX_UNKNOWN_CHILDREN {
+                return Err(ValidationError::MalformedTlvStream);
+            }
+            check_header_allow_padding(&child.container.header, &child.container.payload, false)?;
+        }
+        Ok(())
+    })?;
+    if known_count > 1 {
+        return Err(ValidationError::MalformedTlvStream);
+    }
+    Ok((known_count, total_count))
+}
+
+fn check_exact_leaf_word_len(
+    item: &TlvItem<'_, TlvAny>,
+    expected_words: usize,
+) -> Result<(), ValidationError> {
+    check_header_no_padding(&item.container.header)?;
+    if usize::from(item.container.header.word_len) != expected_words {
+        return Err(ValidationError::MalformedTlvStream);
+    }
+    Ok(())
+}
+
+fn validate_digest_leaf(item: &TlvItem<'_, TlvAny>) -> Result<bool, ValidationError> {
+    let expected = match item.container.header.tag {
+        Sha2_256Digest::TAG => Some(word_size_of::<Sha2_256Digest>()),
+        Sha3_256Digest::TAG => Some(word_size_of::<Sha3_256Digest>()),
+        Sha2_384Digest::TAG => Some(word_size_of::<Sha2_384Digest>()),
+        Sha3_384Digest::TAG => Some(word_size_of::<Sha3_384Digest>()),
+        Sha2_512Digest::TAG => Some(word_size_of::<Sha2_512Digest>()),
+        Sha3_512Digest::TAG => Some(word_size_of::<Sha3_512Digest>()),
+        _ => None,
+    };
+    if let Some(words) = expected {
+        check_exact_leaf_word_len(item, words)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Validates a `PayloadVersion` (`VERS`) item and its optional `ImageVersion` (`IVER`) child.
+pub fn validate_vers_item(vers: &TlvItem<'_, PayloadVersion>) -> Result<(), ValidationError> {
+    validate_vers_item_with_options(vers, true)
+}
+
+/// Validates a `PayloadVersion` (`VERS`) item with configurable `ASCII(Z)` enforcement on
+/// `image_vendor` and `image_family`.
+///
+/// The optional `ImageVersion` (`IVER`) child always enforces printable ASCII (`0x20..=0x7e`)
+/// regardless of `require_ascii_names`. `VERS.security_version == 0` is wire-valid for initial
+/// factory images while host tooling requires explicit configuration.
+pub fn validate_vers_item_with_options(
+    vers: &TlvItem<'_, PayloadVersion>,
+    require_ascii_names: bool,
+) -> Result<(), ValidationError> {
+    check_header_no_padding(&vers.container.header)?;
+    if require_ascii_names {
+        extract_ascii_name(&vers.data.image_vendor.name)?;
+        extract_ascii_name(&vers.data.image_family.name)?;
+    }
+
+    match vers.data.image_domain {
+        ImageDomain::PROD | ImageDomain::DEV | ImageDomain::TEST => {}
+        _ => return Err(ValidationError::InvalidImageDomain),
+    }
+
+    validate_oneof_children(vers.extra, |child| {
+        if child.container.header.tag == ImageVersion::TAG {
+            check_header_allow_padding(&child.container.header, &child.container.payload, true)?;
+            let iver = child
+                .cast::<ImageVersion>()
+                .ok_or(ValidationError::MalformedTlvStream)?;
+            let ver_bytes = iver.version();
+            if ver_bytes.is_empty() || !ver_bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+                return Err(ValidationError::InvalidAsciiString);
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })?;
+    Ok(())
+}
+
+/// Validates a `Measurement` (`MEAS`) item and its single known digest leaf, allowing bounded
+/// unknown extension children for forward compatibility.
+pub fn validate_meas_item(meas: &TlvItem<'_, Measurement>) -> Result<(), ValidationError> {
+    check_header_no_padding(&meas.container.header)?;
+    let (known_count, _) = validate_oneof_children(meas.extra, validate_digest_leaf)?;
+    if known_count == 0 {
+        return Err(ValidationError::MissingMeasurementDigest {
+            group: meas.data.measurement_group,
+        });
+    }
+    Ok(())
 }
