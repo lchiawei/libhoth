@@ -128,6 +128,9 @@ pub(crate) fn with_aligned_tlv_bytes<T>(
 }
 
 #[cfg(test)]
+mod e2e_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

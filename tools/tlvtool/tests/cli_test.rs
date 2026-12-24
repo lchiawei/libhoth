@@ -22,7 +22,8 @@ use std::process::Command;
 fn tlvtool() -> Command {
     let r = runfiles::Runfiles::create().expect("failed to locate runfiles");
     Command::new(
-        runfiles::rlocation!(r, "_main/tools/tlvtool/tlvtool").expect("tlvtool is not in the runfiles"),
+        runfiles::rlocation!(r, "_main/tools/tlvtool/tlvtool")
+            .expect("tlvtool is not in the runfiles"),
     )
 }
 
@@ -494,4 +495,505 @@ fn test_sign_rejects_an_unexpected_signing_authority() {
         &["--expected-otp-fingerprint", &"11".repeat(32)],
     );
     assert!(stderr.contains("OTP fingerprint mismatch"), "{stderr}");
+}
+
+const IMGDESC_LAYOUT_JSON: &str = r#"{
+    "identifier": "ImageDescriptor",
+    "descriptor_offset": "0x00010000",
+    "flash_size": "0x00030000",
+    "version": {
+        "security_version": 5,
+        "image_vendor": "GOOGLE",
+        "image_family": "TESTFAM",
+        "image_domain": "PROD",
+        "image_timestamp": 1760000000,
+        "image_version": "testimg-1.2.3"
+    },
+    "regions": [
+        {
+            "name": "RO_BOOT",
+            "offset": "0x00000000",
+            "size": "0x00010000",
+            "measurement_group": 1,
+            "version": 1,
+            "flags": { "measure": true, "write_protect": true }
+        },
+        {
+            "name": "IMGDESC",
+            "offset": "0x00010000",
+            "size": "0x00010000",
+            "measurement_group": 0,
+            "version": 1,
+            "flags": { "write_protect": true }
+        },
+        {
+            "name": "APP_TXT",
+            "offset": "0x00020000",
+            "size": "0x00010000",
+            "measurement_group": 2,
+            "version": 1,
+            "flags": { "measure": true, "measure_deferred": true, "write_protect": true }
+        }
+    ],
+    "target_watchdog": {
+        "initial_delay_seconds": 10,
+        "watchdog_timeout_seconds": 30,
+        "hold_in_reset_microseconds": 5000,
+        "disarm_after_seconds": 120
+    }
+}"#;
+
+#[test]
+fn test_imgdesc_m4p3_twch_prepare_sign_attach_verify_and_inspect_roundtrip() {
+    let tmp = PathBuf::from(std::env::var(TEST_TEMPDIR).expect("TEST_TMPDIR is not set"));
+    let layout_path = tmp.join("imgdesc_layout.json");
+    let base_img_path = tmp.join("base_flash.bin");
+    let prep_img_path = tmp.join("prep_flash.bin");
+    let unsigned_path = tmp.join("imgd.unsigned");
+    let digest_path = tmp.join("imgd.sha256");
+    let sha384_path = tmp.join("imgd.sha384");
+    let ec_priv_path = tmp.join("ec_p384_priv.bin");
+    let mldsa_seed_path = tmp.join("mldsa_seed.bin");
+    let sigc_path = tmp.join("detached.sigc");
+    let signed_path = tmp.join("imgc.signed");
+    let stamped_img_path = tmp.join("stamped_flash.bin");
+    let exported_json_path = tmp.join("exported_layout.json");
+    let rebuilt_signed_path = tmp.join("rebuilt_imgc.signed");
+
+    std::fs::write(&layout_path, IMGDESC_LAYOUT_JSON).unwrap();
+    let mut flash = vec![0xFFu8; 0x3_0000];
+    flash[0x0000..0x1_0000].fill(0x41);
+    flash[0x2_0000..0x3_0000].fill(0x42);
+    std::fs::write(&base_img_path, &flash).unwrap();
+
+    let mut ec_priv = [0u8; 48];
+    ec_priv[47] = 7;
+    std::fs::write(&ec_priv_path, ec_priv).unwrap();
+    std::fs::write(&mldsa_seed_path, [0x55u8; 32]).unwrap();
+
+    let prep_msg = run(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "--image",
+        base_img_path.to_str().unwrap(),
+        "--out-image",
+        prep_img_path.to_str().unwrap(),
+        "--out-digest",
+        digest_path.to_str().unwrap(),
+        "--out-sha384-digest",
+        sha384_path.to_str().unwrap(),
+        "-o",
+        unsigned_path.to_str().unwrap(),
+    ]);
+    assert!(
+        prep_msg.contains("Unsigned ImageDescriptor (IMGD) written"),
+        "{prep_msg}"
+    );
+    assert_eq!(std::fs::read(&digest_path).unwrap().len(), 32);
+    assert_eq!(std::fs::read(&sha384_path).unwrap().len(), 48);
+
+    let sign_msg = run(&[
+        "imgdesc",
+        "sign",
+        unsigned_path.to_str().unwrap(),
+        "--alg",
+        "m4p3",
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+        "--mldsa-private-key",
+        mldsa_seed_path.to_str().unwrap(),
+        "--out-sigc",
+        sigc_path.to_str().unwrap(),
+    ]);
+    assert!(
+        sign_msg.contains("Detached SignatureContainer (SIGC) written"),
+        "{sign_msg}"
+    );
+
+    let attach_msg = run(&[
+        "imgdesc",
+        "attach",
+        unsigned_path.to_str().unwrap(),
+        "--sigc",
+        sigc_path.to_str().unwrap(),
+        "--image",
+        prep_img_path.to_str().unwrap(),
+        "--out-image",
+        stamped_img_path.to_str().unwrap(),
+        "-o",
+        signed_path.to_str().unwrap(),
+    ]);
+    assert!(
+        attach_msg.contains("Signed ImageDescriptorContainer (IMGC) written"),
+        "{attach_msg}"
+    );
+
+    let verify_msg = run(&["imgdesc", "verify", stamped_img_path.to_str().unwrap()]);
+    assert!(
+        verify_msg.contains("ImageDescriptor verification PASSED"),
+        "{verify_msg}"
+    );
+    assert!(
+        verify_msg.contains("2 group(s) hashed and verified (All)"),
+        "{verify_msg}"
+    );
+
+    let boot_verify_msg = run(&[
+        "imgdesc",
+        "verify",
+        stamped_img_path.to_str().unwrap(),
+        "--boot-only",
+    ]);
+    assert!(
+        boot_verify_msg.contains("BootImmediateOnly"),
+        "{boot_verify_msg}"
+    );
+
+    let exported_json = run(&[
+        "inspect",
+        stamped_img_path.to_str().unwrap(),
+        "--scan-flash",
+        "--format",
+        "json",
+    ]);
+    assert!(exported_json.contains("\"target_watchdog\""));
+    std::fs::write(&exported_json_path, &exported_json).unwrap();
+
+    run(&[
+        "imgdesc",
+        "build",
+        exported_json_path.to_str().unwrap(),
+        "-o",
+        rebuilt_signed_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        std::fs::read(&rebuilt_signed_path).unwrap(),
+        std::fs::read(&signed_path).unwrap()
+    );
+}
+
+#[test]
+fn test_imgdesc_ml44_verify_rejects_corrupted_flash_and_standalone_ec() {
+    let tmp = PathBuf::from(std::env::var(TEST_TEMPDIR).expect("TEST_TMPDIR is not set"));
+    let layout_path = tmp.join("corrupt_layout.json");
+    let base_img_path = tmp.join("corrupt_base.bin");
+    let stamped_img_path = tmp.join("corrupt_stamped.bin");
+    let ec_priv_path = tmp.join("corrupt_ec_p384_priv.bin");
+    let mldsa_seed_path = tmp.join("corrupt_mldsa_seed.bin");
+
+    std::fs::write(&layout_path, IMGDESC_LAYOUT_JSON).unwrap();
+    let mut flash = vec![0xFFu8; 0x3_0000];
+    flash[0x0000..0x1_0000].fill(0x41);
+    flash[0x2_0000..0x3_0000].fill(0x42);
+    std::fs::write(&base_img_path, &flash).unwrap();
+
+    let mut ec_priv = [0u8; 48];
+    ec_priv[47] = 9;
+    std::fs::write(&ec_priv_path, ec_priv).unwrap();
+    std::fs::write(&mldsa_seed_path, [0x66u8; 32]).unwrap();
+
+    // Standalone EC P-384 build must fail:
+    let ec_only_err = run_failing(&[
+        "imgdesc",
+        "build",
+        layout_path.to_str().unwrap(),
+        "--image",
+        base_img_path.to_str().unwrap(),
+        "--out-image",
+        stamped_img_path.to_str().unwrap(),
+        "--ec-private-key",
+        ec_priv_path.to_str().unwrap(),
+    ]);
+    assert!(
+        ec_only_err.contains("Standalone EC P-384 signing is not supported"),
+        "{ec_only_err}"
+    );
+
+    // Pure ML44 build succeeds:
+    run(&[
+        "imgdesc",
+        "build",
+        layout_path.to_str().unwrap(),
+        "--alg",
+        "ml44",
+        "--image",
+        base_img_path.to_str().unwrap(),
+        "--out-image",
+        stamped_img_path.to_str().unwrap(),
+        "--mldsa-private-key",
+        mldsa_seed_path.to_str().unwrap(),
+    ]);
+
+    // Corrupt a byte in APP_TXT (group 2, deferred):
+    let mut img = std::fs::read(&stamped_img_path).unwrap();
+    img[0x2_0000] ^= 0xFF;
+    std::fs::write(&stamped_img_path, &img).unwrap();
+
+    let boot_msg = run(&[
+        "imgdesc",
+        "verify",
+        stamped_img_path.to_str().unwrap(),
+        "--boot-only",
+    ]);
+    assert!(
+        boot_msg.contains("ImageDescriptor verification PASSED"),
+        "{boot_msg}"
+    );
+
+    let stderr = run_failing(&["imgdesc", "verify", stamped_img_path.to_str().unwrap()]);
+    assert!(stderr.contains("RegionHashMismatch"), "{stderr}");
+}
+
+#[test]
+fn test_imgdesc_cli_adjustable_alignment_non_ascii_and_large_imgd() {
+    let tmp = PathBuf::from(std::env::var(TEST_TEMPDIR).expect("TEST_TMPDIR is not set"));
+    let layout_path = tmp.join("relaxed_layout.json");
+    let unsigned_path = tmp.join("relaxed.unsigned");
+    let signed_path = tmp.join("relaxed.signed");
+    let mldsa_seed_path = tmp.join("relaxed_mldsa_seed.bin");
+
+    let mldsa_hex = "55".repeat(1312);
+    let relaxed_json = format!(
+        r#"{{
+            "identifier": "ImageDescriptor",
+            "descriptor_offset": "0x00002000",
+            "flash_size": "0x00006000",
+            "version": {{
+                "security_version": 1,
+                "image_vendor": "hex:80ff010203040506",
+                "image_family": "日本",
+                "image_domain": "PROD",
+                "image_timestamp": 1760000000
+            }},
+            "regions": [
+                {{
+                    "name": "IMGDESC",
+                    "offset": "0x00002000",
+                    "size": "0x00004000",
+                    "measurement_group": 0,
+                    "version": 1,
+                    "flags": {{ "write_protect": true }}
+                }}
+            ],
+            "public_keys": [
+                {{ "key_domain": "prod", "algorithm": "ML44", "mldsa": "{mldsa_hex}" }},
+                {{ "key_domain": "prod", "algorithm": "ML44", "mldsa": "{mldsa_hex}" }}
+            ]
+        }}"#
+    );
+    std::fs::write(&layout_path, relaxed_json).unwrap();
+    std::fs::write(&mldsa_seed_path, [0x77u8; 32]).unwrap();
+
+    let _ = run_failing(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "-o",
+        unsigned_path.to_str().unwrap(),
+    ]);
+
+    run(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+        "-o",
+        unsigned_path.to_str().unwrap(),
+    ]);
+    assert!(std::fs::read(&unsigned_path).unwrap().len() > 2048);
+
+    let _ = run_failing(&[
+        "imgdesc",
+        "prepare",
+        layout_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+        "--max-imgd-size",
+        "2048",
+    ]);
+
+    run(&[
+        "imgdesc",
+        "sign",
+        unsigned_path.to_str().unwrap(),
+        "--mldsa-private-key",
+        mldsa_seed_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+        "-o",
+        signed_path.to_str().unwrap(),
+    ]);
+
+    let _ = run_failing(&["imgdesc", "verify", signed_path.to_str().unwrap()]);
+    let ver_msg = run(&[
+        "imgdesc",
+        "verify",
+        signed_path.to_str().unwrap(),
+        "--descriptor-alignment",
+        "0x1000",
+        "--write-protect-alignment",
+        "0x1000",
+        "--allow-non-ascii-names",
+    ]);
+    assert!(
+        ver_msg.contains("ImageDescriptor verification PASSED"),
+        "{ver_msg}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_tlvtool_binary_does_not_dynamically_link_openssl() {
+    let r = runfiles::Runfiles::create().expect("failed to locate runfiles");
+    let bin_path =
+        runfiles::rlocation!(r, "_main/tools/tlvtool/tlvtool").expect("tlvtool not in runfiles");
+    let bytes = std::fs::read(&bin_path).expect("failed to read tlvtool binary");
+
+    assert!(
+        bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF",
+        "tlvtool is not an ELF binary"
+    );
+    assert_eq!(bytes[4], 2, "expected ELF64");
+    assert_eq!(bytes[5], 1, "expected little-endian ELF64");
+
+    let read_u16 = |off: usize| -> u16 {
+        let end = off.checked_add(2).expect("u16 offset overflow");
+        let slice = bytes.get(off..end).expect("truncated ELF64 u16");
+        u16::from_le_bytes(slice.try_into().unwrap())
+    };
+    let read_u32 = |off: usize| -> u32 {
+        let end = off.checked_add(4).expect("u32 offset overflow");
+        let slice = bytes.get(off..end).expect("truncated ELF64 u32");
+        u32::from_le_bytes(slice.try_into().unwrap())
+    };
+    let read_u64 = |off: usize| -> u64 {
+        let end = off.checked_add(8).expect("u64 offset overflow");
+        let slice = bytes.get(off..end).expect("truncated ELF64 u64");
+        u64::from_le_bytes(slice.try_into().unwrap())
+    };
+    let read_i64 = |off: usize| -> i64 {
+        let end = off.checked_add(8).expect("i64 offset overflow");
+        let slice = bytes.get(off..end).expect("truncated ELF64 i64");
+        i64::from_le_bytes(slice.try_into().unwrap())
+    };
+
+    let e_phoff = usize::try_from(read_u64(32)).unwrap();
+    let e_phentsize = usize::from(read_u16(54));
+    let e_phnum = usize::from(read_u16(56));
+    assert!(
+        e_phentsize >= 56,
+        "unexpected Elf64_Phdr size {e_phentsize}"
+    );
+
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    let mut load_segments: Vec<(u64, u64, u64)> = Vec::new();
+    let mut dynamic_seg: Option<(usize, usize)> = None;
+
+    for i in 0..e_phnum {
+        let ph = i
+            .checked_mul(e_phentsize)
+            .and_then(|d| e_phoff.checked_add(d))
+            .expect("Elf64_Phdr offset overflow");
+        let p_type = read_u32(ph);
+        let p_offset = read_u64(ph.checked_add(8).expect("p_offset overflow"));
+        let p_vaddr = read_u64(ph.checked_add(16).expect("p_vaddr overflow"));
+        let p_filesz = read_u64(ph.checked_add(32).expect("p_filesz overflow"));
+        if p_type == PT_LOAD {
+            load_segments.push((p_vaddr, p_offset, p_filesz));
+        } else if p_type == PT_DYNAMIC {
+            dynamic_seg = Some((
+                usize::try_from(p_offset).unwrap(),
+                usize::try_from(p_filesz).unwrap(),
+            ));
+        }
+    }
+
+    let (dyn_off, dyn_size) = dynamic_seg.expect("expected PT_DYNAMIC segment in tlvtool ELF64");
+    let dyn_end = dyn_off
+        .checked_add(dyn_size)
+        .expect("PT_DYNAMIC range overflow");
+    const DT_NULL: i64 = 0;
+    const DT_NEEDED: i64 = 1;
+    const DT_STRTAB: i64 = 5;
+    const DT_STRSZ: i64 = 10;
+
+    let mut needed_offsets: Vec<usize> = Vec::new();
+    let mut strtab_vaddr: Option<u64> = None;
+    let mut strtab_size: Option<usize> = None;
+
+    let mut cursor = dyn_off;
+    while let Some(next) = cursor.checked_add(16)
+        && next <= dyn_end
+    {
+        let d_tag = read_i64(cursor);
+        let d_val = read_u64(cursor.checked_add(8).expect("d_val overflow"));
+        cursor = next;
+        match d_tag {
+            DT_NULL => break,
+            DT_NEEDED => needed_offsets.push(usize::try_from(d_val).unwrap()),
+            DT_STRTAB => strtab_vaddr = Some(d_val),
+            DT_STRSZ => strtab_size = Some(usize::try_from(d_val).unwrap()),
+            _ => {}
+        }
+    }
+
+    let vaddr = strtab_vaddr.expect("PT_DYNAMIC missing DT_STRTAB");
+    let sz = strtab_size.expect("PT_DYNAMIC missing DT_STRSZ");
+    let strtab_file_off = load_segments
+        .iter()
+        .find_map(|&(seg_vaddr, seg_off, seg_filesz)| {
+            let delta = vaddr.checked_sub(seg_vaddr)?;
+            if delta < seg_filesz {
+                let file_off = seg_off.checked_add(delta)?;
+                usize::try_from(file_off).ok()
+            } else {
+                None
+            }
+        })
+        .expect("DT_STRTAB vaddr does not map into any PT_LOAD segment");
+
+    let strtab_end = strtab_file_off
+        .checked_add(sz)
+        .expect("DT_STRTAB range overflow");
+    let strtab = bytes
+        .get(strtab_file_off..strtab_end)
+        .expect("DT_STRTAB exceeds ELF64 file size");
+    let needed: Vec<&str> = needed_offsets
+        .into_iter()
+        .map(|off| {
+            let tail = strtab
+                .get(off..)
+                .expect("DT_NEEDED offset exceeds DT_STRTAB");
+            let end = tail
+                .iter()
+                .position(|&b| b == 0)
+                .expect("unterminated DT_NEEDED string");
+            std::str::from_utf8(tail.get(..end).expect("DT_NEEDED slice bounds"))
+                .expect("non-UTF-8 DT_NEEDED string")
+        })
+        .collect();
+
+    assert!(
+        !needed.is_empty(),
+        "expected non-empty DT_NEEDED entries in dynamically linked Linux binary"
+    );
+    for lib in &needed {
+        let lower = lib.to_ascii_lowercase();
+        assert!(
+            !lower.contains("libcrypto") && !lower.contains("libssl"),
+            "tlvtool must link BoringSSL statically, found DT_NEEDED={needed:?}"
+        );
+    }
 }

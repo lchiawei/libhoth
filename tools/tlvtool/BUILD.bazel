@@ -35,6 +35,7 @@ rust_library(
         "src/imgdesc/builder.rs",
         "src/imgdesc/composer.rs",
         "src/imgdesc/config.rs",
+        "src/imgdesc/e2e_tests.rs",
         "src/imgdesc/mod.rs",
         "src/imgdesc/verifier.rs",
         "src/inspect.rs",

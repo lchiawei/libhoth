@@ -115,3 +115,96 @@ fn test_inspect_krr_v2_signed_hybrid() {
     let report = inspect_file(signed.as_bytes()).unwrap();
     assert_eq_golden!(&report, "testdata/inspect_test/krr_v2_signed_hybrid.golden");
 }
+
+#[test]
+fn test_inspect_imgdesc_signed_m4p3() {
+    // Use the deterministic NIST P-384 generator G (d = 1) in OpenPRoT wire little-endian hex.
+    let mut priv_one = [0u8; 48];
+    priv_one[47] = 1;
+    let (x_le, y_le) = tlvtool::crypto::p384_public_from_private(&priv_one).unwrap();
+    let x_hex = tlvtool::crypto::to_hex(&x_le);
+    let y_hex = tlvtool::crypto::to_hex(&y_le);
+    let mldsa_pk_hex = "44".repeat(1312);
+    let r_hex = "55".repeat(48);
+    let s_hex = "66".repeat(48);
+    let mldsa_sig_hex = "77".repeat(2420);
+    let json = format!(
+        r#"{{
+        "identifier": "ImageDescriptor",
+        "descriptor_offset": "0x00010000",
+        "flash_size": "0x00030000",
+        "version": {{
+            "security_version": 5,
+            "image_vendor": "GOOGLE",
+            "image_family": "TESTFAM",
+            "image_domain": "PROD",
+            "image_timestamp": 1760000000,
+            "image_version": "testimg-1.2.3"
+        }},
+        "regions": [
+            {{
+                "name": "RO_BOOT",
+                "offset": "0x00000000",
+                "size": "0x00010000",
+                "measurement_group": 1,
+                "version": 1,
+                "flags": {{ "measure": true, "write_protect": true }}
+            }},
+            {{
+                "name": "IMGDESC",
+                "offset": "0x00010000",
+                "size": "0x00010000",
+                "measurement_group": 0,
+                "version": 1,
+                "flags": {{ "write_protect": true }}
+            }},
+            {{
+                "name": "APP_TXT",
+                "offset": "0x00020000",
+                "size": "0x00010000",
+                "measurement_group": 1,
+                "version": 1,
+                "flags": {{ "measure": true, "write_protect": true }}
+            }}
+        ],
+        "measurements": [
+            {{
+                "measurement_group": 1,
+                "algorithm": "SHA2_256",
+                "digest": "1111111111111111111111111111111111111111111111111111111111111111"
+            }}
+        ],
+        "target_watchdog": {{
+            "initial_delay_seconds": 10,
+            "watchdog_timeout_seconds": 30,
+            "hold_in_reset_microseconds": 5000,
+            "disarm_after_seconds": 120
+        }},
+        "signatures": [
+            {{
+                "public_key": {{
+                    "key_domain": "prod",
+                    "algorithm": "m4p3",
+                    "x_le": "{x_hex}",
+                    "y_le": "{y_hex}",
+                    "mldsa": "{mldsa_pk_hex}"
+                }},
+                "signature": {{
+                    "algorithm": "m4p3",
+                    "r_le": "{r_hex}",
+                    "s_le": "{s_hex}",
+                    "mldsa": "{mldsa_sig_hex}"
+                }}
+            }}
+        ]
+    }}"#
+    );
+    let prepared = tlvtool::imgdesc::ImgDescBuilder::from_json_str(&json, None)
+        .unwrap()
+        .skip_signature_verification(true)
+        .prepare(None, false)
+        .unwrap();
+    let signed = prepared.prebuilt_signed.unwrap();
+    let report = inspect_file(signed.as_bytes()).unwrap();
+    assert_eq_golden!(&report, "testdata/inspect_test/imgdesc_signed_m4p3.golden");
+}
