@@ -14,7 +14,9 @@
 
 //! `ImageDescriptor` (`IMGD`) and `ImageDescriptorContainer` (`IMGC`) builders.
 
+use crate::bssl::ZeroizingBytes;
 use crate::crypto::MLDSA44_MU_BYTES;
+use crate::crypto::MLDSA44_PRIVATE_SEED_BYTES;
 use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
 use crate::crypto::MLDSA44_SIGNATURE_LEN;
 use crate::crypto::P384_PUBLIC_KEY_LEN;
@@ -22,6 +24,10 @@ use crate::crypto::P384_SCALAR_BYTES;
 use crate::crypto::compute_mldsa44_mu;
 use crate::crypto::from_hex;
 use crate::crypto::le_bytes;
+use crate::crypto::mldsa44_sign_imgd;
+use crate::crypto::p384_sign;
+use crate::crypto::parse_mldsa44_private_seed;
+use crate::crypto::parse_p384_private_key;
 use crate::crypto::sha256;
 use crate::crypto::sha384;
 use crate::imgdesc::ImgDescError;
@@ -33,8 +39,10 @@ use crate::imgdesc::config::parse_key_domain;
 use crate::imgdesc::verifier::stream_validate_standalone_imgc;
 use crate::imgdesc::with_aligned_tlv_bytes;
 use alloc::format;
+use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
+use openprot_imgdesc::DescriptorSigner;
 use openprot_imgdesc::HashAlgorithm;
 use openprot_imgdesc::ValidationOptions;
 use openprot_imgdesc::parse_single_root;
@@ -480,6 +488,194 @@ impl UnsignedImgDesc {
     }
 }
 
+/// Structured error returned by [`LocalSoftwareSigner`] when implementing [`DescriptorSigner`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SignerError {
+    #[error("signing failed: {0}")]
+    SigningFailed(String),
+    #[error("SIGC TLV encoding failed: {0}")]
+    TlvEncodingFailed(String),
+    #[error("SIGC output buffer too small (needed {needed} bytes, got {available})")]
+    OutputBufferTooSmall { needed: usize, available: usize },
+}
+
+enum LocalSoftwareKeys {
+    MldsaOnly(ZeroizingBytes<MLDSA44_PRIVATE_SEED_BYTES>),
+    Hybrid {
+        ec: ZeroizingBytes<P384_SCALAR_BYTES>,
+        mldsa: ZeroizingBytes<MLDSA44_PRIVATE_SEED_BYTES>,
+    },
+}
+
+/// Local software signer implementing [`DescriptorSigner`] for Hybrid P-384 + ML-DSA-44 (`M4P3`)
+/// and Pure ML-DSA-44 (`ML44`).
+///
+/// Key material is held privately in heap-boxed [`ZeroizingBytes`] and zeroized on drop.
+pub struct LocalSoftwareSigner {
+    key_domain: crypto_rust_proto::KeyDomain,
+    keys: LocalSoftwareKeys,
+}
+
+impl LocalSoftwareSigner {
+    /// Constructs a signer for `M4P3` (both P-384 and ML-DSA-44 keys) or `ML44` (ML-DSA-44 key
+    /// only). Rejects standalone EC P-384 signing.
+    pub fn from_key_bytes(
+        key_domain: crypto_rust_proto::KeyDomain,
+        ec_priv_bytes: Option<&[u8]>,
+        mldsa_priv_bytes: Option<&[u8]>,
+    ) -> ImgDescResult<Self> {
+        let keys = match (ec_priv_bytes, mldsa_priv_bytes) {
+            (Some(ec), Some(mldsa)) => LocalSoftwareKeys::Hybrid {
+                ec: parse_p384_private_key(ec).map_err(|e| {
+                    ImgDescError::InvalidConfig(format!("Invalid EC P-384 private key: {e:#}"))
+                })?,
+                mldsa: parse_mldsa44_private_seed(mldsa).map_err(|e| {
+                    ImgDescError::InvalidConfig(format!("Invalid ML-DSA-44 private seed: {e:#}"))
+                })?,
+            },
+            (None, Some(mldsa)) => {
+                LocalSoftwareKeys::MldsaOnly(parse_mldsa44_private_seed(mldsa).map_err(|e| {
+                    ImgDescError::InvalidConfig(format!("Invalid ML-DSA-44 private seed: {e:#}"))
+                })?)
+            }
+            (Some(_), None) => {
+                return Err(ImgDescError::InvalidConfig(
+                    "Standalone EC P-384 signing is not supported for imgdesc; provide both --ec-private-key and --mldsa-private-key for m4p3, or only --mldsa-private-key for ml44".to_string(),
+                ));
+            }
+            (None, None) => {
+                return Err(ImgDescError::InvalidConfig(
+                    "An ML-DSA-44 private key (ml44) or both EC P-384 and ML-DSA-44 private keys (m4p3) must be provided".to_string(),
+                ));
+            }
+        };
+        Ok(Self { key_domain, keys })
+    }
+
+    /// Like [`Self::from_key_bytes`], enforcing that supplied keys match an explicit `alg`.
+    pub fn from_key_bytes_for_alg(
+        key_domain: crypto_rust_proto::KeyDomain,
+        alg: Option<ImgDescSignAlg>,
+        ec_priv_bytes: Option<&[u8]>,
+        mldsa_priv_bytes: Option<&[u8]>,
+    ) -> ImgDescResult<Self> {
+        if let Some(expected) = alg {
+            match expected {
+                ImgDescSignAlg::M4P3 if ec_priv_bytes.is_none() || mldsa_priv_bytes.is_none() => {
+                    return Err(ImgDescError::InvalidConfig(
+                        "--alg m4p3 requires both --ec-private-key (P-384) and --mldsa-private-key"
+                            .to_string(),
+                    ));
+                }
+                ImgDescSignAlg::ML44 if ec_priv_bytes.is_some() || mldsa_priv_bytes.is_none() => {
+                    return Err(ImgDescError::InvalidConfig(
+                        "--alg ml44 requires --mldsa-private-key and forbids --ec-private-key"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Self::from_key_bytes(key_domain, ec_priv_bytes, mldsa_priv_bytes)
+    }
+
+    pub fn key_domain(&self) -> crypto_rust_proto::KeyDomain {
+        self.key_domain
+    }
+
+    pub fn algorithm(&self) -> ImgDescSignAlg {
+        match self.keys {
+            LocalSoftwareKeys::MldsaOnly(_) => ImgDescSignAlg::ML44,
+            LocalSoftwareKeys::Hybrid { .. } => ImgDescSignAlg::M4P3,
+        }
+    }
+
+    /// Signs the raw `IMGD` TLV bytes (`imgd_bytes`) and returns the `SignatureContainer` proto.
+    pub fn sign_to_proto(
+        &self,
+        imgd_bytes: &[u8],
+    ) -> core::result::Result<crypto_rust_proto::SignatureContainer, SignerError> {
+        match &self.keys {
+            LocalSoftwareKeys::MldsaOnly(mldsa_seed) => {
+                let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(mldsa_seed, imgd_bytes)
+                    .map_err(|e| SignerError::SigningFailed(format!("{e:#}")))?;
+                Ok(protobuf::proto!(crypto_rust_proto::SignatureContainer {
+                    public_key: crypto_rust_proto::PublicKey {
+                        key_domain: self.key_domain,
+                        mldsa: crypto_rust_proto::MlDsa44PublicMaterial {
+                            mldsa: mldsa_pk.to_vec(),
+                        }
+                    },
+                    signature: crypto_rust_proto::Signature {
+                        mldsa: crypto_rust_proto::MlDsa44Signature {
+                            mldsa: mldsa_sig.to_vec(),
+                        }
+                    }
+                }))
+            }
+            LocalSoftwareKeys::Hybrid {
+                ec: ec_priv,
+                mldsa: mldsa_seed,
+            } => {
+                let imgd_sha384 =
+                    sha384(imgd_bytes).map_err(|e| SignerError::SigningFailed(format!("{e:#}")))?;
+                let ((r, s), (x, y)) = p384_sign(ec_priv, &imgd_sha384)
+                    .map_err(|e| SignerError::SigningFailed(format!("{e:#}")))?;
+                let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(mldsa_seed, imgd_bytes)
+                    .map_err(|e| SignerError::SigningFailed(format!("{e:#}")))?;
+                Ok(protobuf::proto!(crypto_rust_proto::SignatureContainer {
+                    public_key: crypto_rust_proto::PublicKey {
+                        key_domain: self.key_domain,
+                        hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44PublicMaterial {
+                            x: x.to_vec(),
+                            y: y.to_vec(),
+                            mldsa: mldsa_pk.to_vec(),
+                        }
+                    },
+                    signature: crypto_rust_proto::Signature {
+                        hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44Signature {
+                            r: r.to_vec(),
+                            s: s.to_vec(),
+                            mldsa: mldsa_sig.to_vec(),
+                        }
+                    }
+                }))
+            }
+        }
+    }
+
+    /// Encodes the signed `SignatureContainer` (`SIGC`) directly to wire TLV bytes.
+    pub fn sign_to_sigc_bytes(
+        &self,
+        imgd_bytes: &[u8],
+    ) -> core::result::Result<Vec<u8>, SignerError> {
+        let proto = self.sign_to_proto(imgd_bytes)?;
+        let words =
+            openprot_tlv_proto_conv::message_to_tlv(imgdesc_descriptor::descriptor_set(), &proto)
+                .map_err(|e| SignerError::TlvEncodingFailed(format!("{e}")))?;
+        Ok(words.as_bytes().to_vec())
+    }
+}
+
+impl DescriptorSigner for LocalSoftwareSigner {
+    type Error = SignerError;
+
+    fn sign_descriptor(
+        &self,
+        imgd_bytes: &[u8],
+        out_buf: &mut [u8],
+    ) -> core::result::Result<usize, Self::Error> {
+        let sigc_bytes = self.sign_to_sigc_bytes(imgd_bytes)?;
+        let available = out_buf.len();
+        let needed = sigc_bytes.len();
+        let dest = out_buf
+            .get_mut(..needed)
+            .ok_or(SignerError::OutputBufferTooSmall { needed, available })?;
+        dest.copy_from_slice(&sigc_bytes);
+        Ok(needed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,9 +834,12 @@ mod tests {
     }
 
     #[test]
-    fn test_unsigned_imgdesc_from_bytes_and_unaligned_load() {
+    fn test_unsigned_imgdesc_and_local_software_signer_m4p3_and_ml44() {
+        use crate::imgdesc::verifier::HostCrypto;
         use alloc::vec;
         use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
+        use openprot_imgdesc::parse_and_validate_sigc;
+        use openprot_imgdesc::verify_imgd_sigc_with_crypto;
         use openprot_tlv::TlvBuilder;
 
         let mut buf = vec![0u32; 256];
@@ -672,5 +871,69 @@ mod tests {
             unsigned.default_key_domain().unwrap(),
             crypto_rust_proto::KeyDomain::PayloadProd
         );
+
+        let mut ec_priv = [0u8; P384_SCALAR_BYTES];
+        ec_priv[P384_SCALAR_BYTES - 1] = 11;
+        let mldsa_seed = [0x44u8; MLDSA44_PRIVATE_SEED_BYTES];
+
+        // Standalone EC P-384 must be rejected.
+        assert!(
+            LocalSoftwareSigner::from_key_bytes(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Some(&ec_priv),
+                None,
+            )
+            .is_err()
+        );
+        // Algorithm flag mismatches must be rejected.
+        assert!(
+            LocalSoftwareSigner::from_key_bytes_for_alg(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Some(ImgDescSignAlg::M4P3),
+                None,
+                Some(&mldsa_seed),
+            )
+            .is_err()
+        );
+        assert!(
+            LocalSoftwareSigner::from_key_bytes_for_alg(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Some(ImgDescSignAlg::ML44),
+                Some(&ec_priv),
+                Some(&mldsa_seed),
+            )
+            .is_err()
+        );
+
+        let imgd_tlv = TlvData::overlay(unsigned.as_words());
+        let imgd_item = imgd_tlv
+            .iter::<proto::imgdesc::ImageDescriptor>()
+            .next()
+            .unwrap();
+
+        for (alg, ec_opt) in [
+            (ImgDescSignAlg::M4P3, Some(ec_priv.as_slice())),
+            (ImgDescSignAlg::ML44, None),
+        ] {
+            let signer = LocalSoftwareSigner::from_key_bytes_for_alg(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Some(alg),
+                ec_opt,
+                Some(&mldsa_seed),
+            )
+            .unwrap();
+            assert_eq!(signer.algorithm(), alg);
+            let mut tiny = [0u8; 8];
+            assert!(matches!(
+                signer.sign_descriptor(unsigned.as_bytes(), &mut tiny),
+                Err(SignerError::OutputBufferTooSmall { .. })
+            ));
+            let mut out = vec![0u8; 8192];
+            let written = signer
+                .sign_descriptor(unsigned.as_bytes(), &mut out)
+                .unwrap();
+            let sigc = parse_and_validate_sigc(&out[..written]).unwrap();
+            verify_imgd_sigc_with_crypto(&HostCrypto, &imgd_item, &sigc).unwrap();
+        }
     }
 }

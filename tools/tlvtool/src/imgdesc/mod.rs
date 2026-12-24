@@ -20,6 +20,8 @@ pub(crate) mod config;
 pub(crate) mod verifier;
 
 pub use builder::ImgDescSignAlg;
+pub use builder::LocalSoftwareSigner;
+pub use builder::SignerError;
 pub use builder::UnsignedImgDesc;
 pub use builder::build_public_key_proto;
 pub use builder::build_sigc_proto;
@@ -68,6 +70,8 @@ pub enum ImgDescError {
     Validation(ValidationError),
     #[error("signature verification failed: {0:?}")]
     SignatureVerificationFailed(ValidationError),
+    #[error(transparent)]
+    Signer(#[from] SignerError),
     #[error(transparent)]
     Crypto(#[from] BsslBackendError),
     #[error(
