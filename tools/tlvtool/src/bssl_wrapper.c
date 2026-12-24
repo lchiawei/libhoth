@@ -14,11 +14,14 @@
 
 #include "tools/tlvtool/src/bssl_wrapper.h"
 
+#include <openssl/bytestring.h>
 #include <openssl/digest.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/mem.h>
+#include <openssl/mldsa.h>
 #include <openssl/sha2.h>
+#include <stdlib.h>
 
 _Static_assert(sizeof(int32_t) == 4u, "int32_t must be 4 bytes");
 _Static_assert((int32_t)TLVTOOL_BSSL_ERR == -1, "TLVTOOL_BSSL_ERR mismatch");
@@ -37,12 +40,141 @@ _Static_assert((int32_t)TLVTOOL_BSSL_HASH_SHA3_384 == 5,
                "TLVTOOL_BSSL_HASH_SHA3_384 mismatch");
 _Static_assert((int32_t)TLVTOOL_BSSL_HASH_SHA3_512 == 6,
                "TLVTOOL_BSSL_HASH_SHA3_512 mismatch");
+
+_Static_assert(MLDSA_SEED_BYTES == TLVTOOL_BSSL_MLDSA44_SEED_BYTES,
+               "MLDSA_SEED_BYTES mismatch");
+_Static_assert(MLDSA44_PUBLIC_KEY_BYTES ==
+                   TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES,
+               "MLDSA44_PUBLIC_KEY_BYTES mismatch");
+_Static_assert(MLDSA44_SIGNATURE_BYTES == TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES,
+               "MLDSA44_SIGNATURE_BYTES mismatch");
+_Static_assert(MLDSA_MU_BYTES == TLVTOOL_BSSL_MLDSA44_MU_BYTES,
+               "MLDSA_MU_BYTES mismatch");
 _Static_assert(SHA256_DIGEST_LENGTH == TLVTOOL_BSSL_SHA256_BYTES,
                "SHA256_DIGEST_LENGTH mismatch");
 _Static_assert(SHA384_DIGEST_LENGTH == TLVTOOL_BSSL_SHA384_BYTES,
                "SHA384_DIGEST_LENGTH mismatch");
 _Static_assert(SHA512_DIGEST_LENGTH == TLVTOOL_BSSL_SHA512_BYTES,
                "SHA512_DIGEST_LENGTH mismatch");
+
+static const uint8_t kEmptyByte = 0u;
+
+static int marshal_mldsa44_public_key(
+    const struct MLDSA44_public_key* pub,
+    uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES]) {
+  CBB cbb;
+  size_t out_len = 0u;
+  if (!CBB_init_fixed(&cbb, out_pk, TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES)) {
+    return 0;
+  }
+  int ok = MLDSA44_marshal_public_key(&cbb, pub) == 1 &&
+           CBB_finish(&cbb, NULL, &out_len) == 1 &&
+           out_len == TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES;
+  CBB_cleanup(&cbb);
+  return ok;
+}
+
+static int mldsa44_keypair_from_seed(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES],
+    struct MLDSA44_private_key* out_priv, struct MLDSA44_public_key* out_pub) {
+  if (!MLDSA44_private_key_from_seed(out_priv, seed,
+                                     TLVTOOL_BSSL_MLDSA44_SEED_BYTES)) {
+    return 0;
+  }
+  if (out_pub != NULL && !MLDSA44_public_from_private(out_pub, out_priv)) {
+    return 0;
+  }
+  return 1;
+}
+
+int32_t tlvtool_bssl_mldsa44_pub_from_seed(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES],
+    uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES]) {
+  if (out_pk == NULL) {
+    return TLVTOOL_BSSL_ERR;
+  }
+  if (seed == NULL) {
+    OPENSSL_cleanse(out_pk, TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES);
+    return TLVTOOL_BSSL_ERR;
+  }
+
+  ERR_set_mark();
+  struct MLDSA44_private_key* priv = calloc(1u, sizeof(*priv));
+  struct MLDSA44_public_key* pub = calloc(1u, sizeof(*pub));
+  int32_t status = TLVTOOL_BSSL_ERR;
+
+  if (priv == NULL || pub == NULL) {
+    goto cleanup;
+  }
+  if (!mldsa44_keypair_from_seed(seed, priv, pub)) {
+    goto cleanup;
+  }
+  if (marshal_mldsa44_public_key(pub, out_pk)) {
+    status = TLVTOOL_BSSL_OK;
+  }
+
+cleanup:
+  if (priv != NULL) {
+    OPENSSL_cleanse(priv, sizeof(*priv));
+    free(priv);
+  }
+  free(pub);
+  if (status != TLVTOOL_BSSL_OK) {
+    OPENSSL_cleanse(out_pk, TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES);
+  }
+  ERR_pop_to_mark();
+  return status;
+}
+
+int32_t tlvtool_bssl_mldsa44_sign(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES], const uint8_t* msg,
+    size_t msg_len, uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
+    uint8_t out_sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES]) {
+  if (seed == NULL || out_pk == NULL || out_sig == NULL ||
+      (msg_len > 0u && msg == NULL)) {
+    if (out_pk != NULL) {
+      OPENSSL_cleanse(out_pk, TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES);
+    }
+    if (out_sig != NULL) {
+      OPENSSL_cleanse(out_sig, TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES);
+    }
+    return TLVTOOL_BSSL_ERR;
+  }
+
+  ERR_set_mark();
+  struct MLDSA44_private_key* priv = calloc(1u, sizeof(*priv));
+  struct MLDSA44_public_key* pub = calloc(1u, sizeof(*pub));
+  const uint8_t* safe_msg = (msg_len > 0u) ? msg : &kEmptyByte;
+  int32_t status = TLVTOOL_BSSL_ERR;
+
+  if (priv == NULL || pub == NULL) {
+    goto cleanup;
+  }
+  if (!mldsa44_keypair_from_seed(seed, priv, pub)) {
+    goto cleanup;
+  }
+  // Sign before writing `out_pk` so a C caller aliasing `msg == out_pk` cannot
+  // overwrite the message before BoringSSL reads it.
+  if (MLDSA44_sign(out_sig, priv, safe_msg, msg_len, NULL, 0u) != 1) {
+    goto cleanup;
+  }
+  if (marshal_mldsa44_public_key(pub, out_pk)) {
+    status = TLVTOOL_BSSL_OK;
+  }
+
+cleanup:
+  if (priv != NULL) {
+    OPENSSL_cleanse(priv, sizeof(*priv));
+    free(priv);
+  }
+  free(pub);
+  if (status != TLVTOOL_BSSL_OK) {
+    OPENSSL_cleanse(out_pk, TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES);
+    OPENSSL_cleanse(out_sig, TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES);
+  }
+  ERR_pop_to_mark();
+  return status;
+}
 
 static const EVP_MD* select_evp_md(int32_t alg) {
   switch (alg) {

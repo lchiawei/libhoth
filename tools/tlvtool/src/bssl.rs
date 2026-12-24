@@ -18,6 +18,10 @@
 //! All FFI functions exchange flat byte buffers and fixed-width `i32` status/alg
 //! values only (no C enum or BoringSSL struct ABI coupling).
 
+use crate::crypto::MLDSA44_MU_BYTES;
+use crate::crypto::MLDSA44_PRIVATE_SEED_BYTES;
+use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
+use crate::crypto::MLDSA44_SIGNATURE_LEN;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -45,6 +49,10 @@ const BSSL_STATUS_OK: i32 = 1;
 // LINT.ThenChange(//tools/tlvtool/src/bssl_wrapper.h)
 
 const _: () = {
+    assert!(MLDSA44_PRIVATE_SEED_BYTES == 32);
+    assert!(MLDSA44_PUBLIC_KEY_LEN == 1312);
+    assert!(MLDSA44_SIGNATURE_LEN == 2420);
+    assert!(MLDSA44_MU_BYTES == 64);
     assert!(BSSL_STATUS_ERR != BSSL_STATUS_INVALID);
     assert!(BSSL_STATUS_INVALID != BSSL_STATUS_OK);
     assert!(BSSL_STATUS_ERR != BSSL_STATUS_OK);
@@ -178,6 +186,15 @@ impl Drop for ZeroizingVec {
 }
 
 unsafe extern "C" {
+    fn tlvtool_bssl_mldsa44_pub_from_seed(seed: *const u8, out_pk: *mut u8) -> i32;
+    fn tlvtool_bssl_mldsa44_sign(
+        seed: *const u8,
+        msg: *const u8,
+        msg_len: usize,
+        out_pk: *mut u8,
+        out_sig: *mut u8,
+    ) -> i32;
+
     fn tlvtool_bssl_hash_slices(
         alg: i32,
         slices: *const *const u8,
@@ -195,6 +212,49 @@ fn slice_ptr_len(slice: &[u8]) -> (*const u8, usize) {
         (core::ptr::null(), 0)
     } else {
         (slice.as_ptr(), slice.len())
+    }
+}
+
+/// Derives an encoded 1312-byte ML-DSA-44 public key from a 32-byte private `seed`.
+pub fn mldsa44_pub_from_seed(
+    seed: &[u8; MLDSA44_PRIVATE_SEED_BYTES],
+    out_pk: &mut [u8; MLDSA44_PUBLIC_KEY_LEN],
+) -> Result<()> {
+    // SAFETY: `seed` (32 bytes) and `out_pk` (1312 bytes) are valid, non-aliasing buffers
+    // matching the C wrapper contract.
+    let rc = unsafe { tlvtool_bssl_mldsa44_pub_from_seed(seed.as_ptr(), out_pk.as_mut_ptr()) };
+    if rc == BSSL_STATUS_OK {
+        Ok(())
+    } else {
+        Err(anyhow!("BoringSSL ML-DSA-44 public key derivation failed"))
+    }
+}
+
+/// Signs raw message bytes with a 32-byte ML-DSA-44 private `seed` using
+/// BoringSSL's randomized FIPS 204 Pure ML-DSA-44 signer (empty context),
+/// returning `(public_key, signature)`.
+pub fn mldsa44_sign(
+    seed: &[u8; MLDSA44_PRIVATE_SEED_BYTES],
+    msg: &[u8],
+) -> Result<([u8; MLDSA44_PUBLIC_KEY_LEN], [u8; MLDSA44_SIGNATURE_LEN])> {
+    let mut pk = [0u8; MLDSA44_PUBLIC_KEY_LEN];
+    let mut sig = [0u8; MLDSA44_SIGNATURE_LEN];
+    let (msg_ptr, msg_len) = slice_ptr_len(msg);
+    // SAFETY: `seed` (32B), `pk` (1312B), and `sig` (2420B) are valid, non-aliasing buffers;
+    // `msg_ptr` is valid for `msg_len` bytes (or null when `msg_len == 0`).
+    let rc = unsafe {
+        tlvtool_bssl_mldsa44_sign(
+            seed.as_ptr(),
+            msg_ptr,
+            msg_len,
+            pk.as_mut_ptr(),
+            sig.as_mut_ptr(),
+        )
+    };
+    if rc == BSSL_STATUS_OK {
+        Ok((pk, sig))
+    } else {
+        Err(anyhow!("BoringSSL ML-DSA-44 signing failed"))
     }
 }
 

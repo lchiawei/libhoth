@@ -58,9 +58,18 @@ pub use crate::bssl::BsslBackendError;
 pub use crate::bssl::ZeroizingBytes;
 pub use crate::bssl::ZeroizingVec;
 pub use crate::bssl::hash_slices;
+pub use crate::bssl::mldsa44_pub_from_seed;
+pub use crate::bssl::mldsa44_sign as mldsa44_sign_imgd;
 pub use crate::bssl::sha384;
 pub use openprot_sha256_sw::Sha256;
 pub use openprot_sha256_sw::sha256;
+
+// LINT.IfChange(bssl_wire_sizes)
+/// Length of an ML-DSA-44 private seed (`xi`), in bytes.
+pub const MLDSA44_PRIVATE_SEED_BYTES: usize = 32;
+
+/// Length of an ML-DSA-44 message representative (`mu`), in bytes.
+pub const MLDSA44_MU_BYTES: usize = 64;
 
 /// Length of an ML-DSA-44 public key, in bytes.
 pub const MLDSA44_PUBLIC_KEY_LEN: usize = 1312;
@@ -938,6 +947,35 @@ mod tests {
         assert!(
             KeyMaterial::parse(Algorithm::P256, KeyBytes::Hybrid { ec: &raw, pq: &raw }).is_err()
         );
+    }
+
+    #[test]
+    fn test_bssl_mldsa44_golden_vectors_and_signing() {
+        // Golden vector from BoringSSL / Wycheproof (`ML-DSA-44`):
+        // seed = [0x2a; 32], message = b"Hello world".
+        const SEED: [u8; MLDSA44_PRIVATE_SEED_BYTES] = [0x2a; MLDSA44_PRIVATE_SEED_BYTES];
+        const MSG: &[u8] = b"Hello world";
+        const EXPECTED_PUB_PREFIX: [u8; 32] = [
+            0xdb, 0x9a, 0xc6, 0x77, 0x08, 0xf2, 0xba, 0x0f, 0xac, 0x1f, 0x92, 0xbd, 0x80, 0x2f,
+            0x9b, 0xe8, 0x9e, 0xca, 0xb9, 0x66, 0xfe, 0xef, 0x59, 0x87, 0x2a, 0x1a, 0x9a, 0xc9,
+            0x0b, 0x11, 0x11, 0x17,
+        ];
+        const EXPECTED_PUB_SUFFIX: [u8; 32] = [
+            0x15, 0x5b, 0xe6, 0x1f, 0x07, 0x23, 0xc2, 0x74, 0x38, 0x8a, 0x53, 0x2a, 0xbe, 0x29,
+            0xdd, 0x70, 0x23, 0xe3, 0x27, 0x08, 0x5f, 0x4c, 0x9d, 0xda, 0x41, 0x83, 0x9b, 0x7b,
+            0x33, 0x57, 0xab, 0x9d,
+        ];
+        let mut pub_key = [0u8; MLDSA44_PUBLIC_KEY_LEN];
+        mldsa44_pub_from_seed(&SEED, &mut pub_key).unwrap();
+        assert_eq!(pub_key[..32], EXPECTED_PUB_PREFIX);
+        assert_eq!(pub_key[MLDSA44_PUBLIC_KEY_LEN - 32..], EXPECTED_PUB_SUFFIX);
+
+        let (derived_pk, sig_msg) = mldsa44_sign_imgd(&SEED, MSG).unwrap();
+        assert_eq!(derived_pk, pub_key);
+        assert_ne!(sig_msg, [0u8; MLDSA44_SIGNATURE_LEN]);
+
+        let (_, sig_empty) = mldsa44_sign_imgd(&SEED, &[]).unwrap();
+        assert_ne!(sig_empty, [0u8; MLDSA44_SIGNATURE_LEN]);
     }
 
     #[test]

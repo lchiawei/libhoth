@@ -22,8 +22,13 @@
 extern "C" {
 #endif
 
-// Fixed wire sizes for digest primitives.
+// Fixed wire sizes for ML-DSA-44 and digest primitives.
 // LINT.IfChange(bssl_wire_sizes)
+#define TLVTOOL_BSSL_MLDSA44_SEED_BYTES 32u
+#define TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES 1312u
+#define TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES 2420u
+#define TLVTOOL_BSSL_MLDSA44_MU_BYTES 64u
+
 #define TLVTOOL_BSSL_SHA256_BYTES 32u
 #define TLVTOOL_BSSL_SHA384_BYTES 48u
 #define TLVTOOL_BSSL_SHA512_BYTES 64u
@@ -55,6 +60,20 @@ enum tlvtool_bssl_status {
   TLVTOOL_BSSL_OK = 1,
 };
 // LINT.ThenChange(//tools/tlvtool/src/bssl.rs)
+
+// Derives the encoded 1312-byte ML-DSA-44 public key from a 32-byte seed.
+// Output buffer must not alias input buffer.
+int32_t tlvtool_bssl_mldsa44_pub_from_seed(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES],
+    uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES]);
+
+// Derives the public key from `seed` and signs raw `msg` (empty context) using
+// the randomized BoringSSL ML-DSA-44 algorithm.
+// Output buffers must not alias each other or any input buffer.
+int32_t tlvtool_bssl_mldsa44_sign(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES], const uint8_t* msg,
+    size_t msg_len, uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
+    uint8_t out_sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES]);
 
 // Computes the digest of `num_slices` concatenated byte buffers using the
 // specified `alg` (`TLVTOOL_BSSL_HASH_*`), writing exactly `out_len` bytes to
