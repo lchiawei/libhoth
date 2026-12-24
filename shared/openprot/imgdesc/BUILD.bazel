@@ -16,25 +16,29 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
+_IMGDESC_SRCS = [
+    "lib.rs",
+    "streaming.rs",
+    "validator.rs",
+]
+
+_IMGDESC_DEPS = [
+    "//shared/crypto:sha256_sw",
+    "//shared/fingerprints",
+    "//shared/openprot/proto:crypto_tlv",
+    "//shared/openprot/proto:imgdesc_tlv",
+    "//shared/openprot/proto:key_rotation_tlv",
+    "//shared/tlv",
+    "//third_party:zerocopy",
+]
+
 rust_library(
     name = "imgdesc",
-    srcs = [
-        "lib.rs",
-        "streaming.rs",
-        "validator.rs",
-    ],
+    srcs = _IMGDESC_SRCS,
     crate_name = "openprot_imgdesc",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = [
-        "//shared/crypto:sha256_sw",
-        "//shared/fingerprints",
-        "//shared/openprot/proto:crypto_tlv",
-        "//shared/openprot/proto:imgdesc_tlv",
-        "//shared/openprot/proto:key_rotation_tlv",
-        "//shared/tlv",
-        "//third_party:zerocopy",
-    ],
+    deps = _IMGDESC_DEPS,
 )
 
 rust_test(
@@ -45,4 +49,141 @@ rust_test(
     deps = [
         "//shared/openprot/proto:identity_tlv",
     ],
+)
+
+rust_library(
+    name = "imgdesc_opt",
+    testonly = True,
+    srcs = _IMGDESC_SRCS,
+    crate_name = "openprot_imgdesc",
+    edition = "2024",
+    rustc_flags = [
+        "-Copt-level=2",
+        "-Cdebug-assertions=off",
+        "-Coverflow-checks=on",
+    ],
+    visibility = ["//visibility:private"],
+    deps = _IMGDESC_DEPS,
+)
+
+rust_library(
+    name = "imgdesc_no_panic_probe",
+    testonly = True,
+    srcs = ["no_panic_probe.rs"],
+    edition = "2024",
+    rustc_flags = [
+        "-Copt-level=2",
+        "-Cdebug-assertions=off",
+        "-Coverflow-checks=on",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":imgdesc_opt",
+        "//shared/openprot/proto:crypto_tlv",
+        "//shared/openprot/proto:imgdesc_tlv",
+        "//shared/openprot/proto:key_rotation_tlv",
+        "//shared/tlv",
+    ],
+)
+
+# Materialize optimized `exec`-configuration rlibs for `openprot_imgdesc`, its
+# monomorphized probe, and its workspace dependencies so `imgdesc_no_panic_test`
+# verifies release codegen even when tests run under default fastbuild.
+genrule(
+    name = "imgdesc_opt_rlib",
+    testonly = True,
+    outs = ["imgdesc_opt.rlib"],
+    cmd = "cp $(location :imgdesc_opt) $@",
+    tools = [":imgdesc_opt"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "imgdesc_no_panic_probe_rlib",
+    testonly = True,
+    outs = ["imgdesc_no_panic_probe.rlib"],
+    cmd = "cp $(location :imgdesc_no_panic_probe) $@",
+    tools = [":imgdesc_no_panic_probe"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "sha256_sw_opt_rlib",
+    testonly = True,
+    outs = ["openprot_sha256_sw_opt.rlib"],
+    cmd = "cp $(location //shared/crypto:sha256_sw) $@",
+    tools = ["//shared/crypto:sha256_sw"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "fingerprints_opt_rlib",
+    testonly = True,
+    outs = ["openprot_fingerprints_opt.rlib"],
+    cmd = "cp $(location //shared/fingerprints) $@",
+    tools = ["//shared/fingerprints"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "tlv_opt_rlib",
+    testonly = True,
+    outs = ["openprot_tlv_opt.rlib"],
+    cmd = "cp $(location //shared/tlv) $@",
+    tools = ["//shared/tlv"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "crypto_tlv_opt_rlib",
+    testonly = True,
+    outs = ["crypto_tlv_opt.rlib"],
+    cmd = "cp $(location //shared/openprot/proto:crypto_tlv) $@",
+    tools = ["//shared/openprot/proto:crypto_tlv"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "imgdesc_tlv_opt_rlib",
+    testonly = True,
+    outs = ["imgdesc_tlv_opt.rlib"],
+    cmd = "cp $(location //shared/openprot/proto:imgdesc_tlv) $@",
+    tools = ["//shared/openprot/proto:imgdesc_tlv"],
+    visibility = ["//visibility:private"],
+)
+
+genrule(
+    name = "key_rotation_tlv_opt_rlib",
+    testonly = True,
+    outs = ["key_rotation_tlv_opt.rlib"],
+    cmd = "cp $(location //shared/openprot/proto:key_rotation_tlv) $@",
+    tools = ["//shared/openprot/proto:key_rotation_tlv"],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "imgdesc_no_panic_test",
+    size = "small",
+    srcs = ["no_panic_test.rs"],
+    data = [
+        ":crypto_tlv_opt_rlib",
+        ":fingerprints_opt_rlib",
+        ":imgdesc_no_panic_probe_rlib",
+        ":imgdesc_opt_rlib",
+        ":imgdesc_tlv_opt_rlib",
+        ":key_rotation_tlv_opt_rlib",
+        ":sha256_sw_opt_rlib",
+        ":tlv_opt_rlib",
+    ],
+    edition = "2024",
+    env = {
+        "CRYPTO_TLV_OPT_RLIB": "$(rootpath :crypto_tlv_opt_rlib)",
+        "FINGERPRINTS_OPT_RLIB": "$(rootpath :fingerprints_opt_rlib)",
+        "IMGDESC_OPT_RLIB": "$(rootpath :imgdesc_opt_rlib)",
+        "IMGDESC_PROBE_RLIB": "$(rootpath :imgdesc_no_panic_probe_rlib)",
+        "IMGDESC_TLV_OPT_RLIB": "$(rootpath :imgdesc_tlv_opt_rlib)",
+        "KEY_ROTATION_TLV_OPT_RLIB": "$(rootpath :key_rotation_tlv_opt_rlib)",
+        "SHA256_SW_OPT_RLIB": "$(rootpath :sha256_sw_opt_rlib)",
+        "TLV_OPT_RLIB": "$(rootpath :tlv_opt_rlib)",
+    },
 )
