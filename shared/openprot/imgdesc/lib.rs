@@ -17,6 +17,7 @@
 
 #![no_std]
 
+pub mod streaming;
 pub mod validator;
 
 use crypto_tlv::KeyDomain;
@@ -34,6 +35,13 @@ use imgdesc_tlv::MeasurementExt;
 use openprot_sha256_sw::sha256;
 use openprot_tlv::TlvItem;
 use zerocopy::IntoBytes;
+
+pub use streaming::DescriptorSource;
+pub use streaming::MAX_FIRMWARE_IMGD_WORDS;
+pub use streaming::MAX_UNKNOWN_IMGC_CHILDREN;
+pub use streaming::SliceSource;
+pub use streaming::peek_streamed_imgd_words;
+pub use streaming::stream_and_validate_imgd_prefix;
 
 pub use validator::MAX_UNKNOWN_CHILDREN;
 pub use validator::cast_exact_leaf;
