@@ -25,12 +25,17 @@ use crate::StructureValidator;
 use crate::ValidationError;
 use crate::validator::MAX_UNKNOWN_CHILDREN;
 use crate::validator::check_header_no_padding;
+use crate::validator::expected_pkey_leaf_word_len;
+use crate::validator::expected_sign_leaf_word_len;
+use crate::validator::expected_sign_tag_for_pkey_tag;
 use crate::validator::parse_and_validate_sigc;
 use crate::validator::parse_single_root_words;
+use crate::validator::pkey_material_tag;
 use crate::validator::validate_pkey_item;
 use crypto_tlv::HybridP384MlDsa44PublicMaterial;
 use crypto_tlv::HybridP384MlDsa44Signature;
 use crypto_tlv::PublicKey;
+use crypto_tlv::PublicKeyExt;
 use crypto_tlv::Signature;
 use crypto_tlv::SignatureContainer;
 use imgdesc_tlv::ImageDescriptor;
@@ -318,6 +323,169 @@ fn find_pkey_span_in_sigc(
     Err(ValidationError::MalformedSignatureContainer)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedSignKind {
+    Known(u32),
+    UnknownOnly,
+}
+
+fn expected_sign_kind_for_pkey_tag(tag: Option<u32>) -> Result<ExpectedSignKind, ValidationError> {
+    match tag {
+        Some(pk_tag) => {
+            let sign_tag = expected_sign_tag_for_pkey_tag(pk_tag)
+                .ok_or(ValidationError::MalformedSignatureContainer)?;
+            Ok(ExpectedSignKind::Known(sign_tag))
+        }
+        None => Ok(ExpectedSignKind::UnknownOnly),
+    }
+}
+
+fn validate_oversized_oneof_from_source<S: DescriptorSource + ?Sized>(
+    source: &S,
+    offset: usize,
+    total_words: usize,
+    prefix_words: usize,
+    expected_leaf_word_len: fn(u32) -> Option<usize>,
+) -> Result<Option<u32>, ValidationError> {
+    if total_words < prefix_words {
+        return Err(ValidationError::MalformedTlvStream);
+    }
+    let mut rel_words = prefix_words;
+    let mut known_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut total_count = 0usize;
+    let mut found_known_tag: Option<u32> = None;
+
+    while rel_words < total_words {
+        let (leaf_offset, leaf_hdr, leaf_words) =
+            read_checked_child_header(source, offset, rel_words, total_words)?;
+        total_count = total_count
+            .checked_add(1)
+            .ok_or(ValidationError::MalformedTlvStream)?;
+        if let Some(known_word_len) = expected_leaf_word_len(leaf_hdr.tag) {
+            check_header_no_padding(&leaf_hdr)?;
+            if usize::from(leaf_hdr.word_len) != known_word_len {
+                return Err(ValidationError::MalformedTlvStream);
+            }
+            known_count = known_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedTlvStream)?;
+            found_known_tag = Some(leaf_hdr.tag);
+        } else {
+            unknown_count = unknown_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedTlvStream)?;
+            if unknown_count > MAX_UNKNOWN_CHILDREN {
+                return Err(ValidationError::MalformedTlvStream);
+            }
+            check_source_child_allow_padding(source, leaf_offset, &leaf_hdr, leaf_words)?;
+        }
+        rel_words = rel_words
+            .checked_add(leaf_words)
+            .ok_or(ValidationError::MalformedTlvStream)?;
+    }
+
+    if known_count > 1 || total_count == 0 {
+        return Err(ValidationError::MalformedTlvStream);
+    }
+    Ok(found_known_tag)
+}
+
+fn validate_oversized_sigc_from_source<S: DescriptorSource + ?Sized>(
+    source: &S,
+    sigc_offset: usize,
+    sigc_hdr: &TlvHeader,
+    sigc_words: usize,
+    pkey_work: &mut [u32],
+) -> Result<(u32, u16), ValidationError> {
+    check_header_no_padding(sigc_hdr)?;
+    if sigc_words < SIGC_PREFIX_WORDS {
+        return Err(ValidationError::MalformedTlvStream);
+    }
+
+    let mut rel_words = SIGC_PREFIX_WORDS;
+    let mut pkey_span: Option<(u32, u16)> = None;
+    let mut expected_sign_kind: Option<ExpectedSignKind> = None;
+    let mut sign_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut seen_sign = false;
+
+    while rel_words < sigc_words {
+        let (sub_offset, sub_hdr, sub_words) =
+            read_checked_child_header(source, sigc_offset, rel_words, sigc_words)?;
+
+        if sub_hdr.tag == PublicKey::TAG {
+            if seen_sign || pkey_span.is_some() {
+                return Err(ValidationError::MalformedSignatureContainer);
+            }
+            check_header_no_padding(&sub_hdr)?;
+            let found_pk_tag = if sub_words <= pkey_work.len() {
+                let pkey_slice = pkey_work
+                    .get_mut(..sub_words)
+                    .ok_or(ValidationError::MalformedSignatureContainer)?;
+                source.read_at(sub_offset, pkey_slice.as_mut_bytes())?;
+                let root = parse_single_root_words(pkey_slice)?;
+                let pkey = root
+                    .cast::<PublicKey>()
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                validate_pkey_item(&pkey)?;
+                pkey.key_material().map(|km| pkey_material_tag(&km))
+            } else {
+                validate_oversized_oneof_from_source(
+                    source,
+                    sub_offset,
+                    sub_words,
+                    PKEY_PREFIX_WORDS,
+                    expected_pkey_leaf_word_len,
+                )?
+            };
+            expected_sign_kind = Some(expected_sign_kind_for_pkey_tag(found_pk_tag)?);
+            let pkey_off_u32 =
+                u32::try_from(sub_offset).map_err(|_| ValidationError::MalformedTlvStream)?;
+            let pkey_w_u16 =
+                u16::try_from(sub_words).map_err(|_| ValidationError::MalformedTlvStream)?;
+            pkey_span = Some((pkey_off_u32, pkey_w_u16));
+        } else if sub_hdr.tag == Signature::TAG {
+            check_header_no_padding(&sub_hdr)?;
+            if sign_count > 0 {
+                return Err(ValidationError::MalformedSignatureContainer);
+            }
+            seen_sign = true;
+            sign_count = 1;
+            let found_sign_tag = validate_oversized_oneof_from_source(
+                source,
+                sub_offset,
+                sub_words,
+                SIGN_PREFIX_WORDS,
+                expected_sign_leaf_word_len,
+            )?;
+            match (expected_sign_kind, found_sign_tag) {
+                (Some(ExpectedSignKind::Known(exp_tag)), Some(actual_tag))
+                    if exp_tag == actual_tag => {}
+                (Some(ExpectedSignKind::UnknownOnly), None) => {}
+                _ => return Err(ValidationError::MalformedSignatureContainer),
+            }
+        } else {
+            unknown_count = unknown_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedSignatureContainer)?;
+            if unknown_count > MAX_UNKNOWN_SIGC_CHILDREN {
+                return Err(ValidationError::MalformedSignatureContainer);
+            }
+            check_source_child_allow_padding(source, sub_offset, &sub_hdr, sub_words)?;
+        }
+
+        rel_words = rel_words
+            .checked_add(sub_words)
+            .ok_or(ValidationError::MalformedTlvStream)?;
+    }
+
+    if sign_count != 1 {
+        return Err(ValidationError::MalformedSignatureContainer);
+    }
+    pkey_span.ok_or(ValidationError::MalformedSignatureContainer)
+}
+
 fn peek_imgd_in_imgc<S: DescriptorSource + ?Sized>(
     source: &S,
     offset: usize,
@@ -398,8 +566,9 @@ where
 /// `source` without capping the total `IMGC` container size.
 ///
 /// Reads and validates the inner `IMGD` into `imgd_buf`, then streams and validates every
-/// `SIGC` and unknown forward-compatible child TLV using `work_buf`, recording validated
-/// `SIGC` spans into `out_spans`.
+/// `SIGC` (including oversized `SIGC` and `PKEY` entries larger than `work_buf`) and unknown
+/// forward-compatible child TLV using `work_buf`, recording validated `SIGC` spans into
+/// `out_spans`.
 ///
 /// # Caller Precondition
 /// Callers verifying a descriptor stored at a known flash offset must set
@@ -443,12 +612,22 @@ where
             let slot = out_spans
                 .get_mut(sigc_count)
                 .ok_or(ValidationError::TooManySignatures)?;
-            let sigc_slice = work_buf
-                .get_mut(..child_words)
-                .ok_or(ValidationError::WorkBufferTooSmall)?;
-            source.read_at(child_offset, sigc_slice.as_mut_bytes())?;
-            let sigc = parse_and_validate_sigc(sigc_slice.as_bytes())?;
-            let (pkey_offset, pkey_words) = find_pkey_span_in_sigc(&sigc, child_offset)?;
+            let (pkey_offset, pkey_words) = if child_words <= work_buf.len() {
+                let sigc_slice = work_buf
+                    .get_mut(..child_words)
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                source.read_at(child_offset, sigc_slice.as_mut_bytes())?;
+                let sigc = parse_and_validate_sigc(sigc_slice.as_bytes())?;
+                find_pkey_span_in_sigc(&sigc, child_offset)?
+            } else {
+                validate_oversized_sigc_from_source(
+                    source,
+                    child_offset,
+                    &child_hdr,
+                    child_words,
+                    work_buf,
+                )?
+            };
             let sigc_offset_u32 =
                 u32::try_from(child_offset).map_err(|_| ValidationError::MalformedTlvStream)?;
             let sigc_words_u16 =
@@ -512,6 +691,10 @@ mod streaming_prefix_tests {
     use super::*;
     use crate::IMG_DESCRIPTOR_MAGIC;
     use crate::ValidationOptions;
+    use crypto_tlv::KeyDomain;
+    use crypto_tlv::MlDsa44PublicMaterial;
+    use crypto_tlv::MlDsa44Signature;
+    use crypto_tlv::P256PublicMaterial;
     use identity_tlv::ImageFamily;
     use identity_tlv::ImageVendor;
     use imgdesc_tlv::ImageDomain;
@@ -659,6 +842,167 @@ mod streaming_prefix_tests {
         assert_eq!(
             read_pkey_from_span(&signed_src, &spans[0], &mut tiny_work).err(),
             Some(ValidationError::WorkBufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn test_stream_imgc_ordering_oversized_sigc_and_read_pkey_validation() {
+        let mut imgd_buf = [0u32; 128];
+        let imgd_bytes = build_minimal_imgd(&mut imgd_buf, 0x2000);
+        let imgd_item = TlvData::overlay_bytes(imgd_bytes)
+            .unwrap()
+            .iter::<ImageDescriptor>()
+            .next()
+            .unwrap();
+        let opts = ValidationOptions {
+            expected_descriptor_offset: Some(0x2000),
+            flash_size: Some(0x8000),
+            max_imgd_bytes: None,
+            descriptor_alignment: 0x1000,
+            region_alignment: 0x1000,
+            write_protect_alignment: 0x1000,
+            require_ascii_names: true,
+            allow_sub_image_descriptor: false,
+            expected_key_domain: None,
+        };
+        let validator = OptsValidator(opts);
+
+        // 1. Unknown TLV before IMGD inside IMGC must be rejected:
+        let mut bad_imgc_buf = [0u32; 256];
+        bad_imgc_buf[0] = ImageDescriptorContainer::TAG;
+        bad_imgc_buf[2] = u32::from_le_bytes(*b"UNKN");
+        bad_imgc_buf[3] = 1;
+        bad_imgc_buf[4] = 0;
+        let imgd_words = <[u32]>::ref_from_bytes(imgd_bytes).unwrap();
+        bad_imgc_buf[5..5 + imgd_words.len()].copy_from_slice(imgd_words);
+        bad_imgc_buf[1] = (3 + imgd_words.len()) as u32;
+        let bad_imgc_len = (2 + 3 + imgd_words.len()) * 4;
+        let mut s_imgd = [0u32; MAX_FIRMWARE_IMGD_WORDS];
+        let mut s_work = [0u32; SIGC_WORK_WORDS];
+        let mut s_spans = [SigcSpan::default(); MAX_STREAMED_SIGCS];
+        assert_eq!(
+            stream_and_validate_imgc(
+                &SliceSource(&bad_imgc_buf.as_bytes()[..bad_imgc_len]),
+                0,
+                &validator,
+                &mut s_imgd,
+                &mut s_work,
+                &mut s_spans,
+            )
+            .err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // 2. Valid IMGC with ML44 SIGC scanned with oversized path (work_buf < SIGC words):
+        let mut ml44_imgc_buf = [0u32; 1200];
+        let (_, mut mb) = TlvBuilder::new::<ImageDescriptorContainer>(&mut ml44_imgc_buf).unwrap();
+        mb.add_copy(&imgd_item).unwrap();
+        mb.add_in::<SignatureContainer, _>(|_, sb| {
+            sb.add_in::<PublicKey, _>(|pkey, pb| {
+                pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+                let k = pb.add::<MlDsa44PublicMaterial>()?;
+                k.mldsa = [0x42u8; 1312];
+                Ok(())
+            })?;
+            sb.add_in::<Signature, _>(|_, sigb| {
+                let s = sigb.add::<MlDsa44Signature>()?;
+                s.mldsa = [0x24u8; 2420];
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let ml44_bytes = mb.finish().into_bytes(&ml44_imgc_buf).unwrap();
+        let src = SliceSource(ml44_bytes);
+        assert_eq!(peek_streamed_imgd_words(&src, 0).unwrap(), imgd_words.len());
+
+        // Small work_buf (400 words < ML44 SIGC 944 words) exercises validate_oversized_sigc_from_source:
+        let mut small_work = [0u32; 400];
+        let (parsed_imgd, count) = validator
+            .stream_and_validate_container(&src, 0, &mut s_imgd, &mut small_work, &mut s_spans)
+            .unwrap();
+        assert_eq!(parsed_imgd.data.descriptor_offset, 0x2000);
+        assert_eq!(count, 1);
+
+        let mut pk_work = [0u32; 400];
+        let pkey = read_pkey_from_span(&src, &s_spans[0], &mut pk_work).unwrap();
+        assert_eq!(pkey.data.key_domain, KeyDomain::PAYLOAD_PROD);
+
+        // Undersized pkey_buf returns WorkBufferTooSmall:
+        let mut tiny_pk = [0u32; 4];
+        assert_eq!(
+            read_pkey_from_span(&src, &s_spans[0], &mut tiny_pk).err(),
+            Some(ValidationError::WorkBufferTooSmall)
+        );
+
+        // 3. read_pkey_from_span rejects malformed PKEYs via validate_pkey_item:
+        // 3a. Non-zero reserved byte on PKEY header:
+        let mut bad_hdr_pkey = [0u32; 21];
+        bad_hdr_pkey[0] = PublicKey::TAG;
+        bad_hdr_pkey[1] = 0x0001_0013; // word_len = 19, reserved = 1
+        bad_hdr_pkey[2] = KeyDomain::PAYLOAD_PROD.0;
+        let bad_span = SigcSpan {
+            sigc_offset: 0,
+            sigc_words: 21,
+            pkey_offset: 0,
+            pkey_words: 21,
+        };
+        assert_eq!(
+            read_pkey_from_span(
+                &SliceSource(bad_hdr_pkey.as_bytes()),
+                &bad_span,
+                &mut pk_work
+            )
+            .err(),
+            Some(ValidationError::NonZeroReservedOrFlags)
+        );
+
+        // 3b. Valid PKEY header but inner P256PublicMaterial has wrong word_len (15 instead of 16):
+        let mut bad_inner_pkey = [0u32; 20];
+        bad_inner_pkey[0] = PublicKey::TAG;
+        bad_inner_pkey[1] = 18; // 1 (key_domain) + 2 (leaf hdr) + 15 (bad P256 len)
+        bad_inner_pkey[2] = KeyDomain::PAYLOAD_PROD.0;
+        bad_inner_pkey[3] = P256PublicMaterial::TAG;
+        bad_inner_pkey[4] = 15;
+        let bad_inner_span = SigcSpan {
+            sigc_offset: 0,
+            sigc_words: 20,
+            pkey_offset: 0,
+            pkey_words: 20,
+        };
+        assert_eq!(
+            read_pkey_from_span(
+                &SliceSource(bad_inner_pkey.as_bytes()),
+                &bad_inner_span,
+                &mut pk_work,
+            )
+            .err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // 3c. Valid PKEY header with 2 key material children (violates oneof count == 1):
+        let mut two_keys_pkey = [0u32; 39];
+        two_keys_pkey[0] = PublicKey::TAG;
+        two_keys_pkey[1] = 37; // 1 + 18 + 18
+        two_keys_pkey[2] = KeyDomain::PAYLOAD_PROD.0;
+        two_keys_pkey[3] = P256PublicMaterial::TAG;
+        two_keys_pkey[4] = 16;
+        two_keys_pkey[21] = P256PublicMaterial::TAG;
+        two_keys_pkey[22] = 16;
+        let two_keys_span = SigcSpan {
+            sigc_offset: 0,
+            sigc_words: 39,
+            pkey_offset: 0,
+            pkey_words: 39,
+        };
+        assert_eq!(
+            read_pkey_from_span(
+                &SliceSource(two_keys_pkey.as_bytes()),
+                &two_keys_span,
+                &mut pk_work,
+            )
+            .err(),
+            Some(ValidationError::MalformedTlvStream)
         );
     }
 }
