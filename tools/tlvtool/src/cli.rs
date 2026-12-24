@@ -258,6 +258,7 @@ pub enum ImgDescCommands {
     Prepare(ImgDescPrepareArgs),
     Sign(ImgDescSignArgs),
     Attach(ImgDescAttachArgs),
+    Build(Box<ImgDescBuildArgs>),
     Verify(ImgDescVerifyArgs),
 }
 
@@ -481,6 +482,95 @@ pub struct ImgDescAttachArgs {
 }
 
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand, name = "build")]
+/// Build an ImageDescriptor (IMGD) or signed ImageDescriptorContainer (IMGC) and optionally stamp into a flash image.
+pub struct ImgDescBuildArgs {
+    /// path to the JSON layout configuration file.
+    #[argh(positional)]
+    pub config: String,
+
+    /// output descriptor file path.
+    #[argh(option, short = 'o')]
+    pub out: Option<String>,
+
+    /// optional base flash image file path.
+    #[argh(option)]
+    pub image: Option<String>,
+
+    /// optional output path for the stamped flash image.
+    #[argh(option)]
+    pub out_image: Option<String>,
+
+    /// optional output path for the standalone descriptor.
+    #[argh(option)]
+    pub out_descriptor: Option<String>,
+
+    /// overwrite non-0xFF bytes in the target descriptor region of the flash image.
+    #[argh(switch)]
+    pub overwrite_descriptor: bool,
+
+    /// skip cryptographic signature verification and key-domain checks of attached SIGC containers (IMGD structure and measurement checks still run).
+    #[argh(switch)]
+    pub skip_verify: bool,
+
+    /// optional signature algorithm: "m4p3" (Hybrid P-384 + ML-DSA-44) or "ml44" (Pure ML-DSA-44). Inferred from key flags when omitted.
+    #[argh(option)]
+    pub alg: Option<String>,
+
+    /// optional path to EC (P-384) private key file for local signing (raw 48-byte big-endian scalar, SEC1, or PKCS#8 DER/PEM).
+    #[argh(option)]
+    pub ec_private_key: Option<String>,
+
+    /// optional path to ML-DSA-44 private seed file for local signing (raw 32-byte seed, PEM/hex, or PKCS#8).
+    #[argh(option)]
+    pub mldsa_private_key: Option<String>,
+
+    /// optional path to EC (P-384) public key file for detached attachment (SPKI/SEC1 in DER, PEM, hex, or base64, or raw 96-byte big-endian X || Y).
+    #[argh(option)]
+    pub ec_public_key: Option<String>,
+
+    /// optional path to EC (P-384) signature file for detached attachment (DER or raw 96-byte big-endian r || s).
+    #[argh(option)]
+    pub ec_signature: Option<String>,
+
+    /// optional path to ML-DSA-44 public key file for detached signature attachment (raw, SPKI, PEM, hex, or base64).
+    #[argh(option)]
+    pub mldsa_public_key: Option<String>,
+
+    /// optional path to ML-DSA-44 signature file for detached signature attachment (raw, PEM, hex, or base64).
+    #[argh(option)]
+    pub mldsa_signature: Option<String>,
+
+    /// optional path(s) to detached SignatureContainer (SIGC) binary files.
+    #[argh(option)]
+    pub sigc: Vec<String>,
+
+    /// optional key domain (prod, dev, test, bios_prod, bios_dev, rotr, authz_cmd). Defaults to IMGD.VERS.image_domain.
+    #[argh(option)]
+    pub key_domain: Option<String>,
+
+    /// optional primary descriptor offset alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub descriptor_alignment: Option<String>,
+
+    /// optional region offset and size alignment in bytes (default 0x1000 = 4 KiB).
+    #[argh(option)]
+    pub region_alignment: Option<String>,
+
+    /// optional write_protect region alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub write_protect_alignment: Option<String>,
+
+    /// optional maximum IMGD byte size limit (unconstrained by default; e.g. 2048 for Earl Grey).
+    #[argh(option)]
+    pub max_imgd_size: Option<String>,
+
+    /// allow non-ASCII 8-byte values in image_vendor, image_family, and region names.
+    #[argh(switch)]
+    pub allow_non_ascii_names: bool,
+}
+
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
 #[argh(subcommand, name = "verify")]
 /// Verify an ImageDescriptorContainer (IMGC) or full flash image structurally, cryptographically, and against region hashes / KRR.
 pub struct ImgDescVerifyArgs {
@@ -544,6 +634,7 @@ pub fn handle_imgdesc(args: ImgDescArgs) -> Result<String> {
         ImgDescCommands::Prepare(prep_args) => handle_imgdesc_prepare(prep_args),
         ImgDescCommands::Sign(sign_args) => handle_imgdesc_sign(sign_args),
         ImgDescCommands::Attach(attach_args) => handle_imgdesc_attach(attach_args),
+        ImgDescCommands::Build(build_args) => handle_imgdesc_build(*build_args),
         ImgDescCommands::Verify(verify_args) => handle_imgdesc_verify(verify_args),
     }
 }
@@ -1007,6 +1098,144 @@ pub fn handle_imgdesc_attach(args: ImgDescAttachArgs) -> Result<String> {
     finalize_and_write_signed_imgdesc(&common, ctx.builder, &ctx.validation, ctx.img_bytes, None)
 }
 
+pub fn handle_imgdesc_build(args: ImgDescBuildArgs) -> Result<String> {
+    ensure!(
+        args.image.is_none() || args.out_image.is_some(),
+        "--image requires --out-image (use 'imgdesc prepare' to compute digests from --image without writing a stamped flash image)"
+    );
+    ensure!(
+        !args.overwrite_descriptor || args.out_image.is_some(),
+        "--overwrite-descriptor requires --out-image"
+    );
+    let alg = args
+        .alg
+        .as_deref()
+        .map(ImgDescSignAlg::parse_str)
+        .transpose()?;
+    let base_image = match &args.image {
+        Some(p) => Some(std::fs::read(p).with_context(|| format!("Failed to read image {p}"))?),
+        None => None,
+    };
+    let want_image = args.out_image.is_some();
+    let builder = apply_cli_validation_overrides(
+        ImgDescBuilder::from_file(&args.config).context("Failed to load imgdesc config")?,
+        args.descriptor_alignment.as_deref(),
+        args.region_alignment.as_deref(),
+        args.write_protect_alignment.as_deref(),
+        args.max_imgd_size.as_deref(),
+        args.allow_non_ascii_names,
+    )?;
+    let mut prepared = builder
+        .skip_signature_verification(args.skip_verify)
+        .prepare(base_image.as_deref(), want_image)
+        .map_err(|e| map_build_signature_error(e, args.skip_verify))
+        .context("Failed to build ImageDescriptor")?;
+
+    let ec_priv = read_opt_secret_file("EC P-384 private key", args.ec_private_key.as_deref())?;
+    let mldsa_priv =
+        read_opt_secret_file("ML-DSA-44 private key", args.mldsa_private_key.as_deref())?;
+    let ec_pub = read_opt_file("EC P-384 public key", args.ec_public_key.as_deref())?;
+    let ec_sig = read_opt_file("EC P-384 signature", args.ec_signature.as_deref())?;
+    let mldsa_pub = read_opt_file("ML-DSA-44 public key", args.mldsa_public_key.as_deref())?;
+    let mldsa_sig = read_opt_file("ML-DSA-44 signature", args.mldsa_signature.as_deref())?;
+
+    let has_local_keys = ec_priv.is_some() || mldsa_priv.is_some();
+    let has_detached_parts =
+        ec_pub.is_some() || ec_sig.is_some() || mldsa_pub.is_some() || mldsa_sig.is_some();
+    if alg.is_some() {
+        ensure!(
+            has_local_keys || has_detached_parts,
+            "--alg requires local signing keys or detached key and signature options"
+        );
+    }
+
+    let has_cli_sigs = has_local_keys || has_detached_parts || !args.sigc.is_empty();
+
+    let desc_bytes: Vec<u8> = if has_cli_sigs {
+        let mut sb = match &prepared.prebuilt_signed {
+            Some(pre) => SignedImgDescBuilder::from_bytes(pre.as_bytes())?,
+            None => SignedImgDescBuilder::new(prepared.unsigned.clone()),
+        };
+        let key_domain = match &args.key_domain {
+            Some(d) => parse_key_domain(d)?,
+            None => sb.unsigned().default_key_domain()?,
+        };
+        if has_local_keys {
+            let signer = LocalSoftwareSigner::from_key_bytes_for_alg(
+                key_domain,
+                alg,
+                ec_priv.as_deref(),
+                mldsa_priv.as_deref(),
+            )?;
+            sb = sb.add_signature_with_signer(&signer)?;
+        }
+        if has_detached_parts {
+            let sigc_proto = build_detached_sigc_proto_for_alg(
+                key_domain,
+                alg,
+                ec_pub.as_deref(),
+                ec_sig.as_deref(),
+                mldsa_pub.as_deref(),
+                mldsa_sig.as_deref(),
+            )?;
+            sb = sb.add_signature_container(sigc_proto);
+        }
+        for sigc_path in &args.sigc {
+            let sigc_bytes = std::fs::read(sigc_path)
+                .with_context(|| format!("Failed to read detached SIGC {sigc_path}"))?;
+            sb = sb.add_raw_sigc_bytes(&sigc_bytes)?;
+        }
+        let build_opts = prepared
+            .config
+            .validation_options_for_image(prepared.composed_image.as_deref())?;
+        sb.skip_signature_verification(args.skip_verify)
+            .build_with_options(&build_opts)
+            .map_err(|e| map_build_signature_error(e, args.skip_verify))?
+            .to_bytes()
+    } else if let Some(signed) = &prepared.prebuilt_signed {
+        signed.as_bytes().to_vec()
+    } else {
+        prepared.unsigned.as_bytes().to_vec()
+    };
+
+    if args.out_image.is_some()
+        && let Some(img) = &mut prepared.composed_image
+    {
+        stamp_descriptor_cli(
+            img,
+            prepared.unsigned.descriptor_offset(),
+            &desc_bytes,
+            args.overwrite_descriptor,
+        )?;
+    }
+
+    if let Some(out_desc_path) = &args.out_descriptor {
+        std::fs::write(out_desc_path, &desc_bytes)
+            .with_context(|| format!("Failed to write descriptor to {out_desc_path}"))?;
+    }
+
+    if let Some(out_img_path) = &args.out_image {
+        let img = prepared
+            .composed_image
+            .as_ref()
+            .context("No flash image available to write to --out-image")?;
+        std::fs::write(out_img_path, img)
+            .with_context(|| format!("Failed to write flash image to {out_img_path}"))?;
+    }
+
+    match args.out.as_deref() {
+        Some(path) => {
+            std::fs::write(path, &desc_bytes).with_context(|| format!("Failed to write {path}"))?;
+            Ok(format!(
+                "ImageDescriptor successfully written to {path} ({} bytes)\n  SHA-256(IMGD): {}",
+                desc_bytes.len(),
+                to_hex(prepared.unsigned.imgd_digest())
+            ))
+        }
+        None => inspect_file(&desc_bytes).context("Failed to inspect built ImageDescriptor"),
+    }
+}
+
 pub fn handle_imgdesc_verify(args: ImgDescVerifyArgs) -> Result<String> {
     let file_bytes =
         std::fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file))?;
@@ -1104,6 +1333,20 @@ mod tests {
         assert!(inspect.scan_flash);
         assert_eq!(inspect.format.as_deref(), Some("json"));
 
+        let imgdesc_build = ImgDescArgs::from_args(
+            &["imgdesc"],
+            &["build", "layout.json", "--alg", "m4p3", "-o", "imgc.signed"],
+        )
+        .expect("Failed to parse 'imgdesc build'");
+        match imgdesc_build.command {
+            ImgDescCommands::Build(b) => {
+                assert_eq!(b.config, "layout.json");
+                assert_eq!(b.alg.as_deref(), Some("m4p3"));
+                assert_eq!(b.out.as_deref(), Some("imgc.signed"));
+            }
+            _ => panic!("Expected ImgDesc Build subcommand"),
+        }
+
         let imgdesc_verify =
             ImgDescArgs::from_args(&["imgdesc"], &["verify", "flash.bin", "--boot-only"])
                 .expect("Failed to parse 'imgdesc verify'");
@@ -1189,7 +1432,67 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_flag_guards_for_sign_overwrite_descriptor() {
+    fn test_cli_flag_guards_for_build_image_and_overwrite_descriptor() {
+        let build_err = handle_imgdesc_build(ImgDescBuildArgs {
+            config: "unused.json".into(),
+            out: Some("desc.bin".into()),
+            image: Some("base.bin".into()),
+            out_image: None,
+            out_descriptor: None,
+            overwrite_descriptor: false,
+            skip_verify: false,
+            alg: None,
+            ec_private_key: None,
+            mldsa_private_key: None,
+            ec_public_key: None,
+            ec_signature: None,
+            mldsa_public_key: None,
+            mldsa_signature: None,
+            sigc: vec![],
+            key_domain: None,
+            descriptor_alignment: None,
+            region_alignment: None,
+            write_protect_alignment: None,
+            max_imgd_size: None,
+            allow_non_ascii_names: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            build_err.contains("--image requires --out-image"),
+            "{build_err}"
+        );
+
+        let overwrite_build_err = handle_imgdesc_build(ImgDescBuildArgs {
+            config: "unused.json".into(),
+            out: Some("desc.bin".into()),
+            image: None,
+            out_image: None,
+            out_descriptor: None,
+            overwrite_descriptor: true,
+            skip_verify: false,
+            alg: None,
+            ec_private_key: None,
+            mldsa_private_key: None,
+            ec_public_key: None,
+            ec_signature: None,
+            mldsa_public_key: None,
+            mldsa_signature: None,
+            sigc: vec![],
+            key_domain: None,
+            descriptor_alignment: None,
+            region_alignment: None,
+            write_protect_alignment: None,
+            max_imgd_size: None,
+            allow_non_ascii_names: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            overwrite_build_err.contains("--overwrite-descriptor requires --out-image"),
+            "{overwrite_build_err}"
+        );
+
         let overwrite_sign_err = handle_imgdesc_sign(ImgDescSignArgs {
             record: "unused.imgd".into(),
             out: Some("desc.imgc".into()),
@@ -1254,6 +1557,190 @@ mod tests {
                 "structural error {structural:?} must not suggest --skip-verify: {err}"
             );
         }
+
+        // End-to-end CLI build/sign checks: structural failure omits --skip-verify hint,
+        // while tampered signature verification failure includes it.
+        use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
+        use crate::crypto::MLDSA44_SIGNATURE_LEN;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::var_os("TEST_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!(
+                "tlvtool_cli_hint_{}_{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("layout.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "descriptor_offset": "0x00010000",
+                "flash_size": "0x00020000",
+                "version": {
+                    "security_version": 1,
+                    "image_vendor": "GOOGLE",
+                    "image_family": "TESTFAM",
+                    "image_domain": "PROD"
+                },
+                "regions": [
+                    {
+                        "name": "IMGDESC",
+                        "offset": "0x00010000",
+                        "size": "0x00010000",
+                        "flags": { "write_protect": true }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let mldsa_seed = [0x33u8; 32];
+        let mut mldsa_pk = [0u8; MLDSA44_PUBLIC_KEY_LEN];
+        crate::crypto::mldsa44_pub_from_seed(&mldsa_seed, &mut mldsa_pk).unwrap();
+        let pk_path = dir.join("mldsa.pub");
+        let bad_sig_path = dir.join("mldsa.bad.sig");
+        std::fs::write(&pk_path, mldsa_pk).unwrap();
+        std::fs::write(&bad_sig_path, [0x11u8; MLDSA44_SIGNATURE_LEN]).unwrap();
+
+        let bad_sig_err = format!(
+            "{:#}",
+            handle_imgdesc_build(ImgDescBuildArgs {
+                config: cfg_path.to_string_lossy().into_owned(),
+                out: Some(dir.join("out.imgc").to_string_lossy().into_owned()),
+                image: None,
+                out_image: None,
+                out_descriptor: None,
+                overwrite_descriptor: false,
+                skip_verify: false,
+                alg: Some("ml44".into()),
+                ec_private_key: None,
+                mldsa_private_key: None,
+                ec_public_key: None,
+                ec_signature: None,
+                mldsa_public_key: Some(pk_path.to_string_lossy().into_owned()),
+                mldsa_signature: Some(bad_sig_path.to_string_lossy().into_owned()),
+                sigc: vec![],
+                key_domain: None,
+                descriptor_alignment: None,
+                region_alignment: None,
+                write_protect_alignment: None,
+                max_imgd_size: None,
+                allow_non_ascii_names: false,
+            })
+            .unwrap_err()
+        );
+        assert!(
+            bad_sig_err.contains("(pass --skip-verify to bypass signature verification)"),
+            "signature failure must include --skip-verify hint: {bad_sig_err}"
+        );
+
+        let structural_build_err = format!(
+            "{:#}",
+            handle_imgdesc_build(ImgDescBuildArgs {
+                config: cfg_path.to_string_lossy().into_owned(),
+                out: Some(dir.join("out2.imgc").to_string_lossy().into_owned()),
+                image: None,
+                out_image: None,
+                out_descriptor: None,
+                overwrite_descriptor: false,
+                skip_verify: false,
+                alg: None,
+                ec_private_key: None,
+                mldsa_private_key: None,
+                ec_public_key: None,
+                ec_signature: None,
+                mldsa_public_key: None,
+                mldsa_signature: None,
+                sigc: vec![],
+                key_domain: None,
+                descriptor_alignment: None,
+                region_alignment: None,
+                write_protect_alignment: None,
+                max_imgd_size: Some("64".into()),
+                allow_non_ascii_names: false,
+            })
+            .unwrap_err()
+        );
+        assert!(
+            structural_build_err.contains("DescriptorTooLarge"),
+            "expected DescriptorTooLarge: {structural_build_err}"
+        );
+        assert!(
+            !structural_build_err.contains("--skip-verify"),
+            "structural build failure must omit --skip-verify hint: {structural_build_err}"
+        );
+
+        // Also check finalize_and_write_signed_imgdesc via handle_imgdesc_sign on SubImgDescriptor
+        // without --allow-sub-image-descriptor (InvalidIdentifier structural error):
+        let sub_prep = ImgDescBuilder::from_json_str(
+            r#"{
+                "identifier": "SubImgDescriptor",
+                "descriptor_offset": "0x00001004",
+                "flash_size": "0x00003000",
+                "version": {
+                    "security_version": 1,
+                    "image_vendor": "GOOGLE",
+                    "image_family": "SUBFAM",
+                    "image_domain": "PROD"
+                },
+                "regions": [
+                    {
+                        "name": "SUB_DESC",
+                        "offset": "0x00001000",
+                        "size": "0x00002000",
+                        "flags": {}
+                    }
+                ]
+            }"#,
+            None,
+        )
+        .unwrap()
+        .prepare(None, false)
+        .unwrap();
+        let sub_path = dir.join("sub.unsigned");
+        let seed_path = dir.join("mldsa.seed");
+        std::fs::write(&sub_path, sub_prep.unsigned.as_bytes()).unwrap();
+        std::fs::write(&seed_path, mldsa_seed).unwrap();
+        let structural_sign_err = format!(
+            "{:#}",
+            handle_imgdesc_sign(ImgDescSignArgs {
+                record: sub_path.to_string_lossy().into_owned(),
+                out: Some(dir.join("sub.signed").to_string_lossy().into_owned()),
+                out_sigc: None,
+                alg: Some("ml44".into()),
+                ec_private_key: None,
+                mldsa_private_key: Some(seed_path.to_string_lossy().into_owned()),
+                key_domain: None,
+                image: None,
+                out_image: None,
+                in_place: false,
+                overwrite_descriptor: false,
+                skip_verify: false,
+                descriptor_alignment: None,
+                region_alignment: None,
+                write_protect_alignment: None,
+                max_imgd_size: None,
+                allow_non_ascii_names: false,
+                allow_sub_image_descriptor: false,
+            })
+            .unwrap_err()
+        );
+        assert!(
+            structural_sign_err.contains("InvalidIdentifier"),
+            "expected InvalidIdentifier: {structural_sign_err}"
+        );
+        assert!(
+            !structural_sign_err.contains("--skip-verify"),
+            "structural sign failure must omit --skip-verify hint: {structural_sign_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
