@@ -18,6 +18,7 @@
 use crate::imgdesc::ImgDescError;
 use crate::imgdesc::ImgDescResult;
 use crate::imgdesc::config::ImgDescConfig;
+use crate::imgdesc::config::RegionConfig;
 use crate::imgdesc::with_aligned_tlv_bytes;
 use alloc::format;
 use alloc::string::ToString;
@@ -192,6 +193,67 @@ pub fn compose_flash_image(
     }
 
     Ok(image)
+}
+
+/// Reads the byte slice for a single `RegionConfig` from `composed_image` when available
+/// (avoiding disk TOCTOU re-reads of `reg.file`), or from `reg.file` otherwise.
+pub(crate) fn read_region_bytes(
+    reg: &RegionConfig,
+    base_dir: Option<&Path>,
+    composed_image: Option<&[u8]>,
+) -> ImgDescResult<Vec<u8>> {
+    if reg.size.0 == 0 {
+        return Err(ImgDescError::Composer(format!(
+            "Region '{}' has zero size",
+            reg.name
+        )));
+    }
+    let end_u32 = reg.offset.0.checked_add(reg.size.0).ok_or_else(|| {
+        ImgDescError::Composer(format!(
+            "Region '{}' offset (0x{:08x}) + size (0x{:08x}) overflows u32",
+            reg.name, reg.offset.0, reg.size.0
+        ))
+    })?;
+    let start = reg.offset.0 as usize;
+    let size = reg.size.0 as usize;
+    let end = end_u32 as usize;
+
+    // Prefer slicing the already-composed in-memory image to avoid re-reading `reg.file` from disk.
+    if let Some(img) = composed_image {
+        let slice = img.get(start..end).ok_or_else(|| {
+            ImgDescError::Composer(format!(
+                "Region '{}' [0x{start:x}..0x{end:x}] exceeds image buffer length (0x{:x})",
+                reg.name,
+                img.len()
+            ))
+        })?;
+        return Ok(slice.to_vec());
+    }
+
+    if let Some(file_str) = &reg.file {
+        let file_path = resolve_region_path(base_dir, file_str);
+        let file_bytes = std::fs::read(&file_path)?;
+        if file_bytes.len() > size {
+            return Err(ImgDescError::Composer(format!(
+                "File '{}' ({} bytes) exceeds region '{}' size ({} bytes)",
+                file_path.display(),
+                file_bytes.len(),
+                reg.name,
+                size
+            )));
+        }
+        let mut buf = vec![0xFFu8; size];
+        let dst = buf.get_mut(..file_bytes.len()).ok_or_else(|| {
+            ImgDescError::Composer("Region buffer shorter than file length".to_string())
+        })?;
+        dst.copy_from_slice(&file_bytes);
+        return Ok(buf);
+    }
+
+    Err(ImgDescError::Composer(format!(
+        "Measured region '{}' has no 'file' in config and no base flash image was provided",
+        reg.name
+    )))
 }
 
 fn read_le_u32_at(buf: &[u8], offset: usize) -> Option<u32> {

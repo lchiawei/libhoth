@@ -23,6 +23,7 @@ use crate::crypto::P384_PUBLIC_KEY_LEN;
 use crate::crypto::P384_SCALAR_BYTES;
 use crate::crypto::compute_mldsa44_mu;
 use crate::crypto::from_hex;
+use crate::crypto::hash_slices;
 use crate::crypto::le_bytes;
 use crate::crypto::mldsa44_sign_imgd;
 use crate::crypto::p384_sign;
@@ -34,15 +35,21 @@ use crate::crypto::parse_validated_p384_public_key;
 use crate::crypto::parse_validated_p384_signature;
 use crate::crypto::sha256;
 use crate::crypto::sha384;
+use crate::crypto::to_hex;
 use crate::imgdesc::ImgDescError;
 use crate::imgdesc::ImgDescResult;
+use crate::imgdesc::composer::read_region_bytes;
+use crate::imgdesc::config::ImgDescConfig;
+use crate::imgdesc::config::MeasurementConfig;
 use crate::imgdesc::config::PublicKeyConfig;
+use crate::imgdesc::config::RegionConfig;
 use crate::imgdesc::config::SignatureContainerConfig;
 use crate::imgdesc::config::SignatureDataConfig;
 use crate::imgdesc::config::parse_key_domain;
 use crate::imgdesc::verifier::HostCrypto;
 use crate::imgdesc::verifier::stream_validate_standalone_imgc;
 use crate::imgdesc::with_aligned_tlv_bytes;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -1136,12 +1143,186 @@ impl SignedImgDescBuilder {
     }
 }
 
+fn hash_measurement_group(
+    group_regions: &[&RegionConfig],
+    alg: HashAlgorithm,
+    base_dir: Option<&Path>,
+    composed_image: Option<&[u8]>,
+) -> ImgDescResult<Vec<u8>> {
+    let mut group_buffers = Vec::with_capacity(group_regions.len());
+    for reg in group_regions {
+        group_buffers.push(read_region_bytes(reg, base_dir, composed_image)?);
+    }
+    let slice_refs: Vec<&[u8]> = group_buffers.iter().map(Vec::as_slice).collect();
+    hash_slices(alg, &slice_refs).map_err(|_| crate::bssl::BsslBackendError.into())
+}
+
+/// Builds `imgdesc_rust_proto::Measurement` entries from `config`, auto-generating `SHA2_256`
+/// entries for measured region groups when `config.measurements` is empty and cross-verifying
+/// pre-populated digests when image or region files are available.
+pub fn build_measurement_protos(
+    config: &ImgDescConfig,
+    base_dir: Option<&Path>,
+    composed_image: Option<&[u8]>,
+) -> ImgDescResult<Vec<imgdesc_rust_proto::Measurement>> {
+    let mut measured_groups_in_order = Vec::new();
+    let mut seen_groups = BTreeSet::new();
+    for reg in &config.regions {
+        if reg.flags.measure && seen_groups.insert(reg.measurement_group) {
+            measured_groups_in_order.push(reg.measurement_group);
+        }
+    }
+
+    let meas_configs: Vec<MeasurementConfig> = if config.measurements.is_empty() {
+        measured_groups_in_order
+            .iter()
+            .map(|&g| MeasurementConfig {
+                measurement_group: g,
+                algorithm: "SHA2_256".to_string(),
+                digest: None,
+            })
+            .collect()
+    } else {
+        config.measurements.clone()
+    };
+
+    let mut meas_protos = Vec::with_capacity(meas_configs.len());
+    for m_cfg in &meas_configs {
+        let alg = parse_hash_algorithm(&m_cfg.algorithm)?;
+        let group_regions: Vec<&RegionConfig> = config
+            .regions
+            .iter()
+            .filter(|r| r.flags.measure && r.measurement_group == m_cfg.measurement_group)
+            .collect();
+
+        let digest_bytes = if let Some(hex_str) = &m_cfg.digest {
+            let raw = from_hex(hex_str).map_err(|e| {
+                ImgDescError::InvalidConfig(format!(
+                    "Invalid digest hex for measurement_group {}: {e}",
+                    m_cfg.measurement_group
+                ))
+            })?;
+            let expected_len = digest_byte_len(alg);
+            if raw.len() != expected_len {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Measurement group {} ({}) digest must be {expected_len} bytes (got {})",
+                    m_cfg.measurement_group,
+                    m_cfg.algorithm,
+                    raw.len()
+                )));
+            }
+            let can_verify_bytes = !group_regions.is_empty()
+                && (composed_image.is_some() || group_regions.iter().all(|r| r.file.is_some()));
+            if can_verify_bytes {
+                let computed =
+                    hash_measurement_group(&group_regions, alg, base_dir, composed_image)?;
+                if computed != raw {
+                    return Err(ImgDescError::InvalidConfig(format!(
+                        "Pre-populated digest for measurement_group {} ({}) does not match image/region bytes (configured {}, computed {})",
+                        m_cfg.measurement_group,
+                        m_cfg.algorithm,
+                        to_hex(&raw),
+                        to_hex(&computed)
+                    )));
+                }
+            }
+            raw
+        } else {
+            if group_regions.is_empty() {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Measurement group {} has no corresponding measured regions",
+                    m_cfg.measurement_group
+                )));
+            }
+            hash_measurement_group(&group_regions, alg, base_dir, composed_image)?
+        };
+
+        let mut m_proto = protobuf::proto!(imgdesc_rust_proto::Measurement {
+            measurement_group: m_cfg.measurement_group,
+        });
+        match alg {
+            HashAlgorithm::Sha2_256 => {
+                m_proto.set_sha2_256(protobuf::proto!(crypto_rust_proto::Sha2_256Digest {
+                    data: digest_bytes,
+                }));
+            }
+            HashAlgorithm::Sha2_384 => {
+                m_proto.set_sha2_384(protobuf::proto!(crypto_rust_proto::Sha2_384Digest {
+                    data: digest_bytes,
+                }));
+            }
+            HashAlgorithm::Sha2_512 => {
+                m_proto.set_sha2_512(protobuf::proto!(crypto_rust_proto::Sha2_512Digest {
+                    data: digest_bytes,
+                }));
+            }
+            HashAlgorithm::Sha3_256 => {
+                m_proto.set_sha3_256(protobuf::proto!(crypto_rust_proto::Sha3_256Digest {
+                    data: digest_bytes,
+                }));
+            }
+            HashAlgorithm::Sha3_384 => {
+                m_proto.set_sha3_384(protobuf::proto!(crypto_rust_proto::Sha3_384Digest {
+                    data: digest_bytes,
+                }));
+            }
+            HashAlgorithm::Sha3_512 => {
+                m_proto.set_sha3_512(protobuf::proto!(crypto_rust_proto::Sha3_512Digest {
+                    data: digest_bytes,
+                }));
+            }
+        }
+        meas_protos.push(m_proto);
+    }
+    Ok(meas_protos)
+}
+
+/// Output of `ImgDescBuilder::prepare`, containing the unsigned `IMGD`, optional composed
+/// flash image (with `0xFF` in the descriptor region), and optional pre-wrapped `SignedImgDesc`
+/// (when `config.signatures` was populated, e.g. from `tlvtool inspect --format json`).
+pub struct PreparedImgDesc {
+    pub config: ImgDescConfig,
+    pub unsigned: UnsignedImgDesc,
+    pub prebuilt_signed: Option<SignedImgDesc>,
+    pub composed_image: Option<Vec<u8>>,
+}
+
+impl PreparedImgDesc {
+    /// Signs this prepared descriptor using `signer` and wraps it into a validated [`SignedImgDesc`].
+    pub fn sign_with<S>(&self, signer: &S) -> ImgDescResult<SignedImgDesc>
+    where
+        S: DescriptorSigner + ?Sized,
+        S::Error: core::fmt::Debug,
+    {
+        let opts = self
+            .config
+            .validation_options_for_image(self.composed_image.as_deref())?;
+        self.sign_with_options(signer, &opts)
+    }
+
+    /// Signs this prepared descriptor using `signer` and validates the built `IMGC` against `options`.
+    pub fn sign_with_options<S>(
+        &self,
+        signer: &S,
+        options: &ValidationOptions,
+    ) -> ImgDescResult<SignedImgDesc>
+    where
+        S: DescriptorSigner + ?Sized,
+        S::Error: core::fmt::Debug,
+    {
+        let sb = match &self.prebuilt_signed {
+            Some(pre) => SignedImgDescBuilder::from_bytes(pre.as_bytes())?,
+            None => SignedImgDescBuilder::new(self.unsigned.clone()),
+        };
+        sb.add_signature_with_signer(signer)?
+            .build_with_options(options)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::p384_public_from_private;
-    use crate::crypto::to_hex;
-    use alloc::string::String;
     use alloc::string::ToString;
 
     fn valid_p384_wire_le_hex() -> (String, String) {
@@ -1530,5 +1711,49 @@ mod tests {
                 .build()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn test_build_measurement_protos_computes_and_cross_checks_digests() {
+        let json = r#"{
+            "descriptor_offset": "0x00010000",
+            "flash_size": "0x00020000",
+            "version": {
+                "security_version": 1,
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD"
+            },
+            "regions": [
+                {
+                    "name": "RO_BOOT",
+                    "offset": "0x00000000",
+                    "size": "0x00010000",
+                    "measurement_group": 1,
+                    "flags": { "measure": true, "write_protect": true }
+                },
+                {
+                    "name": "IMGDESC",
+                    "offset": "0x00010000",
+                    "size": "0x00010000",
+                    "flags": { "write_protect": true }
+                }
+            ]
+        }"#;
+        let mut cfg: ImgDescConfig = serde_json::from_str(json).unwrap();
+        let mut flash = vec![0xFFu8; 0x2_0000];
+        flash[..0x1_0000].fill(0x41);
+
+        let protos = build_measurement_protos(&cfg, None, Some(&flash)).unwrap();
+        assert_eq!(protos.len(), 1);
+        assert_eq!(protos[0].measurement_group(), 1);
+
+        // Pre-populated wrong digest must fail cross-check against flash bytes:
+        cfg.measurements.push(MeasurementConfig {
+            measurement_group: 1,
+            algorithm: "SHA2_256".to_string(),
+            digest: Some("00".repeat(32)),
+        });
+        assert!(build_measurement_protos(&cfg, None, Some(&flash)).is_err());
     }
 }
