@@ -28,6 +28,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//shared/crypto:sha256_sw",
+        "//shared/fingerprints",
         "//shared/openprot/proto:crypto_tlv",
         "//shared/openprot/proto:imgdesc_tlv",
         "//shared/openprot/proto:key_rotation_tlv",
@@ -42,7 +43,6 @@ rust_test(
     crate = ":imgdesc",
     edition = "2024",
     deps = [
-        "//shared/fingerprints",
         "//shared/openprot/proto:identity_tlv",
     ],
 )

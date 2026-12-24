@@ -49,6 +49,7 @@ pub use streaming::VALIDATION_SCRATCH_WORDS;
 pub use streaming::VerifiedKeySummary;
 pub use streaming::VerifiedKeyType;
 pub use streaming::VerifiedSigcInfo;
+pub use streaming::match_krot_spans;
 pub use streaming::peek_streamed_imgd_words;
 pub use streaming::read_pkey_from_span;
 pub use streaming::stream_and_validate_imgc;
