@@ -18,10 +18,15 @@
 //! All FFI functions exchange flat byte buffers and fixed-width `i32` status/alg
 //! values only (no C enum or BoringSSL struct ABI coupling).
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use anyhow::Result;
 use anyhow::anyhow;
+use core::ops::Deref;
+use core::ops::DerefMut;
+use core::sync::atomic::Ordering;
+use core::sync::atomic::compiler_fence;
 use openprot_imgdesc::HashAlgorithm;
 
 // LINT.IfChange(bssl_hash_algs)
@@ -57,6 +62,120 @@ impl core::fmt::Display for BsslBackendError {
 }
 
 impl core::error::Error for BsslBackendError {}
+
+fn zeroize_slice(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: `byte` is a valid, uniquely borrowed mutable reference to a `u8`.
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Heap-boxed fixed-size secret byte buffer that zeroes its contents on drop
+/// using volatile writes and a compiler fence.
+///
+/// Storing the secret inside `Box<[u8; N]>` ensures moving `ZeroizingBytes`
+/// across stack frames transfers only a pointer rather than leaving unzeroed
+/// secret copies on abandoned stack slots.
+pub struct ZeroizingBytes<const N: usize>(Box<[u8; N]>);
+
+impl<const N: usize> ZeroizingBytes<N> {
+    /// Allocates a zero-initialized heap-boxed secret buffer.
+    pub fn zeroed() -> Self {
+        Self(Box::new([0u8; N]))
+    }
+
+    /// Copies `src` directly into a heap-boxed secret buffer if `src.len() == N`.
+    pub fn from_slice(src: &[u8]) -> Option<Self> {
+        if src.len() != N {
+            return None;
+        }
+        let mut buf = Self::zeroed();
+        buf.copy_from_slice(src);
+        Some(buf)
+    }
+}
+
+impl<const N: usize> core::fmt::Debug for ZeroizingBytes<N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ZeroizingBytes([REDACTED])")
+    }
+}
+
+impl<const N: usize> Deref for ZeroizingBytes<N> {
+    type Target = [u8; N];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const N: usize> DerefMut for ZeroizingBytes<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> Drop for ZeroizingBytes<N> {
+    fn drop(&mut self) {
+        zeroize_slice(self.0.as_mut_slice());
+    }
+}
+
+/// Heap-allocated secret byte buffer that zeroes its full allocated capacity
+/// (`0..capacity`) on drop using volatile writes and a compiler fence.
+pub struct ZeroizingVec(Vec<u8>);
+
+impl ZeroizingVec {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for ZeroizingVec {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ZeroizingVec([REDACTED; {}])", self.0.len())
+    }
+}
+
+impl Deref for ZeroizingVec {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[u8]> for ZeroizingVec {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingVec {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+        for slot in self.0.spare_capacity_mut() {
+            // SAFETY: `self.0` exclusively owns all `len..capacity` bytes before deallocation.
+            unsafe {
+                core::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
 
 unsafe extern "C" {
     fn tlvtool_bssl_hash_slices(
@@ -126,4 +245,29 @@ pub fn sha384(data: &[u8]) -> Result<[u8; 48]> {
     digest
         .try_into()
         .map_err(|_| anyhow!("Unexpected SHA-384 digest length"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zeroizing_bytes_and_vec_hygiene() {
+        // Heap-boxed ZeroizingBytes stays pointer-sized so moves do not copy secrets on stack.
+        assert_eq!(size_of::<ZeroizingBytes<48>>(), size_of::<usize>());
+        assert!(ZeroizingBytes::<48>::from_slice(&[1u8; 47]).is_none());
+
+        let zb = ZeroizingBytes::<4>::from_slice(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(&*zb, &[1, 2, 3, 4]);
+        assert_eq!(alloc::format!("{zb:?}"), "ZeroizingBytes([REDACTED])");
+        drop(zb);
+
+        // ZeroizingVec wipes both active length and spare capacity on drop.
+        let mut v = Vec::with_capacity(64);
+        v.extend_from_slice(&[0x5Au8; 32]);
+        v.truncate(8);
+        let zv = ZeroizingVec::new(v);
+        assert_eq!(alloc::format!("{zv:?}"), "ZeroizingVec([REDACTED; 8])");
+        drop(zv);
+    }
 }

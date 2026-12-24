@@ -55,6 +55,8 @@ use serde::Serialize;
 // -----------------------------------------------------------------------------
 
 pub use crate::bssl::BsslBackendError;
+pub use crate::bssl::ZeroizingBytes;
+pub use crate::bssl::ZeroizingVec;
 pub use crate::bssl::hash_slices;
 pub use crate::bssl::sha384;
 pub use openprot_sha256_sw::Sha256;
