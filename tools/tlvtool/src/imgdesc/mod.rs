@@ -15,6 +15,7 @@
 //! `ImageDescriptor` 2.0 (`IMGD` / `IMGC`) host tooling modules.
 
 pub(crate) mod config;
+pub(crate) mod verifier;
 
 pub use config::ImgDescConfig;
 pub use config::MeasurementConfig;
@@ -28,6 +29,10 @@ pub use config::SignatureDataConfig;
 pub use config::TargetWatchdogConfig;
 pub use config::parse_image_domain;
 pub use config::parse_key_domain;
+pub use verifier::HostCrypto;
+pub use verifier::HostDescriptorVerifier;
+pub use verifier::HostStructureValidator;
+pub use verifier::SliceRegionHasher;
 
 use crate::bssl::BsslBackendError;
 use alloc::string::String;
