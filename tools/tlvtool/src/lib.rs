@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+mod bssl;
 pub mod builder;
 pub mod cli;
 pub mod crypto;

@@ -51,9 +51,12 @@ use serde::Deserialize;
 use serde::Serialize;
 
 // -----------------------------------------------------------------------------
-// FIPS 180-4 SHA2-256 (via openprot_sha256_sw)
+// BoringSSL-backed cryptographic primitives and FIPS 180-4 SHA2-256
 // -----------------------------------------------------------------------------
 
+pub use crate::bssl::BsslBackendError;
+pub use crate::bssl::hash_slices;
+pub use crate::bssl::sha384;
 pub use openprot_sha256_sw::Sha256;
 pub use openprot_sha256_sw::sha256;
 
@@ -932,6 +935,68 @@ mod tests {
         assert!(KeyMaterial::parse(Algorithm::HybridP256Mldsa, KeyBytes::Single(&raw)).is_err());
         assert!(
             KeyMaterial::parse(Algorithm::P256, KeyBytes::Hybrid { ec: &raw, pq: &raw }).is_err()
+        );
+    }
+
+    #[test]
+    fn test_nist_fips_180_4_and_fips_202_hash_vectors() {
+        use openprot_imgdesc::HashAlgorithm;
+
+        let msg_56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let msg_112 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let msg_200 = [b'a'; 200];
+
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_256, &[]).unwrap()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_256, &[b"", b"abc", b""]).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        assert_eq!(
+            to_hex(&sha384(b"").unwrap()),
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_384, &[b"abc"]).unwrap()),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_384, &[msg_56]).unwrap()),
+            "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_384, &[msg_112]).unwrap()),
+            "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+        );
+        assert_eq!(
+            to_hex(
+                &hash_slices(
+                    HashAlgorithm::Sha2_384,
+                    &[&msg_200[..73], &msg_200[73..140], &msg_200[140..]]
+                )
+                .unwrap()
+            ),
+            "0691b6e978614b67d60557b2a2cddd53406508522efa21c624dbbfa8ab6e726d5c586b489c7c09f24109a64c10211d48"
+        );
+
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha2_512, &[b"abc"]).unwrap()),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_256, &[b"abc"]).unwrap()),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_384, &[b"abc"]).unwrap()),
+            "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+        );
+        assert_eq!(
+            to_hex(&hash_slices(HashAlgorithm::Sha3_512, &[b"abc"]).unwrap()),
+            "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
         );
     }
 }
