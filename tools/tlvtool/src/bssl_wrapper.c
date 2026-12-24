@@ -14,12 +14,17 @@
 
 #include "tools/tlvtool/src/bssl_wrapper.h"
 
+#include <openssl/bn.h>
 #include <openssl/bytestring.h>
 #include <openssl/digest.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
+#include <openssl/ecdsa.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/mem.h>
 #include <openssl/mldsa.h>
+#include <openssl/nid.h>
 #include <openssl/sha2.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +56,12 @@ _Static_assert(MLDSA44_SIGNATURE_BYTES == TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES,
                "MLDSA44_SIGNATURE_BYTES mismatch");
 _Static_assert(MLDSA_MU_BYTES == TLVTOOL_BSSL_MLDSA44_MU_BYTES,
                "MLDSA_MU_BYTES mismatch");
+_Static_assert(TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES ==
+                   2u * TLVTOOL_BSSL_P384_SCALAR_BYTES,
+               "P384_PUBLIC_KEY_BYTES mismatch");
+_Static_assert(TLVTOOL_BSSL_P384_SIGNATURE_BYTES ==
+                   2u * TLVTOOL_BSSL_P384_SCALAR_BYTES,
+               "P384_SIGNATURE_BYTES mismatch");
 _Static_assert(SHA256_DIGEST_LENGTH == TLVTOOL_BSSL_SHA256_BYTES,
                "SHA256_DIGEST_LENGTH mismatch");
 _Static_assert(SHA384_DIGEST_LENGTH == TLVTOOL_BSSL_SHA384_BYTES,
@@ -323,6 +334,172 @@ int32_t tlvtool_bssl_mldsa44_verify(
 
 cleanup:
   free(pub);
+  ERR_pop_to_mark();
+  return status;
+}
+
+static int p384_scalar_in_range(const BIGNUM* scalar, const BIGNUM* order) {
+  return scalar != NULL && order != NULL && !BN_is_negative(scalar) &&
+         !BN_is_zero(scalar) && BN_cmp(scalar, order) < 0;
+}
+
+// Constructs a validated P-384 EC_KEY (with both private scalar and derived
+// public point set) from a 48-byte big-endian private scalar in [1, n - 1].
+// Writes TLVTOOL_BSSL_OK on success, TLVTOOL_BSSL_INVALID if the scalar is out
+// of range, or TLVTOOL_BSSL_ERR on allocation / BoringSSL API failure.
+static EC_KEY* p384_key_from_private_be(
+    const uint8_t priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES],
+    int32_t* out_status) {
+  *out_status = TLVTOOL_BSSL_ERR;
+  EC_KEY* key = EC_KEY_new_by_curve_name(NID_secp384r1);
+  BIGNUM* priv_bn = NULL;
+  EC_POINT* pub_pt = NULL;
+
+  if (key == NULL) {
+    goto cleanup;
+  }
+  const EC_GROUP* group = EC_KEY_get0_group(key);
+  if (group == NULL) {
+    goto cleanup;
+  }
+  const BIGNUM* order = EC_GROUP_get0_order(group);
+  if (order == NULL) {
+    goto cleanup;
+  }
+
+  priv_bn = BN_bin2bn(priv_be, TLVTOOL_BSSL_P384_SCALAR_BYTES, NULL);
+  if (priv_bn == NULL) {
+    goto cleanup;
+  }
+  if (!p384_scalar_in_range(priv_bn, order)) {
+    *out_status = TLVTOOL_BSSL_INVALID;
+    goto cleanup;
+  }
+  if (!EC_KEY_set_private_key(key, priv_bn)) {
+    goto cleanup;
+  }
+
+  pub_pt = EC_POINT_new(group);
+  if (pub_pt == NULL) {
+    goto cleanup;
+  }
+  if (!EC_POINT_mul(group, pub_pt, priv_bn, NULL, NULL, NULL)) {
+    goto cleanup;
+  }
+  if (!EC_KEY_set_public_key(key, pub_pt)) {
+    goto cleanup;
+  }
+  if (!EC_KEY_check_key(key)) {
+    goto cleanup;
+  }
+  *out_status = TLVTOOL_BSSL_OK;
+
+cleanup:
+  EC_POINT_free(pub_pt);
+  BN_clear_free(priv_bn);
+  if (*out_status != TLVTOOL_BSSL_OK) {
+    EC_KEY_free(key);
+    return NULL;
+  }
+  return key;
+}
+
+static int p384_export_public_xy_be(
+    const EC_KEY* key,
+    uint8_t out_pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]) {
+  const EC_GROUP* group = EC_KEY_get0_group(key);
+  const EC_POINT* pub_pt = EC_KEY_get0_public_key(key);
+  BIGNUM* x = BN_new();
+  BIGNUM* y = BN_new();
+  int ok = 0;
+
+  if (group == NULL || pub_pt == NULL || x == NULL || y == NULL) {
+    goto cleanup;
+  }
+  if (!EC_POINT_get_affine_coordinates_GFp(group, pub_pt, x, y, NULL)) {
+    goto cleanup;
+  }
+  ok =
+      BN_bn2bin_padded(out_pub_xy_be, TLVTOOL_BSSL_P384_SCALAR_BYTES, x) == 1 &&
+      BN_bn2bin_padded(out_pub_xy_be + TLVTOOL_BSSL_P384_SCALAR_BYTES,
+                       TLVTOOL_BSSL_P384_SCALAR_BYTES, y) == 1;
+
+cleanup:
+  BN_free(x);
+  BN_free(y);
+  return ok;
+}
+
+int32_t tlvtool_bssl_p384_public_from_private(
+    const uint8_t priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES],
+    uint8_t out_pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]) {
+  if (out_pub_xy_be == NULL) {
+    return TLVTOOL_BSSL_ERR;
+  }
+  if (priv_be == NULL) {
+    OPENSSL_cleanse(out_pub_xy_be, TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES);
+    return TLVTOOL_BSSL_ERR;
+  }
+
+  ERR_set_mark();
+  int32_t status = TLVTOOL_BSSL_ERR;
+  EC_KEY* key = p384_key_from_private_be(priv_be, &status);
+  if (key != NULL) {
+    status = p384_export_public_xy_be(key, out_pub_xy_be) ? TLVTOOL_BSSL_OK
+                                                          : TLVTOOL_BSSL_ERR;
+    EC_KEY_free(key);
+  }
+  if (status != TLVTOOL_BSSL_OK) {
+    OPENSSL_cleanse(out_pub_xy_be, TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES);
+  }
+  ERR_pop_to_mark();
+  return status;
+}
+
+int32_t tlvtool_bssl_p384_sign_p1363(
+    const uint8_t priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA384_BYTES],
+    uint8_t out_sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES],
+    uint8_t out_pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]) {
+  if (priv_be == NULL || digest == NULL || out_sig_rs_be == NULL ||
+      out_pub_xy_be == NULL) {
+    if (out_sig_rs_be != NULL) {
+      OPENSSL_cleanse(out_sig_rs_be, TLVTOOL_BSSL_P384_SIGNATURE_BYTES);
+    }
+    if (out_pub_xy_be != NULL) {
+      OPENSSL_cleanse(out_pub_xy_be, TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES);
+    }
+    return TLVTOOL_BSSL_ERR;
+  }
+
+  ERR_set_mark();
+  int32_t status = TLVTOOL_BSSL_ERR;
+  EC_KEY* key = p384_key_from_private_be(priv_be, &status);
+  size_t sig_len = 0u;
+
+  if (key == NULL) {
+    goto cleanup;
+  }
+  status = TLVTOOL_BSSL_ERR;
+  // Sign before writing `out_pub_xy_be` so a C caller aliasing `digest` with
+  // `out_pub_xy_be` cannot clobber the digest before signing reads it.
+  if (!ECDSA_sign_p1363(digest, TLVTOOL_BSSL_SHA384_BYTES, out_sig_rs_be,
+                        &sig_len, TLVTOOL_BSSL_P384_SIGNATURE_BYTES, key)) {
+    goto cleanup;
+  }
+  if (sig_len != TLVTOOL_BSSL_P384_SIGNATURE_BYTES) {
+    goto cleanup;
+  }
+  if (p384_export_public_xy_be(key, out_pub_xy_be)) {
+    status = TLVTOOL_BSSL_OK;
+  }
+
+cleanup:
+  EC_KEY_free(key);
+  if (status != TLVTOOL_BSSL_OK) {
+    OPENSSL_cleanse(out_sig_rs_be, TLVTOOL_BSSL_P384_SIGNATURE_BYTES);
+    OPENSSL_cleanse(out_pub_xy_be, TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES);
+  }
   ERR_pop_to_mark();
   return status;
 }

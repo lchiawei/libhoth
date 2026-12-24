@@ -64,6 +64,8 @@ pub use crate::bssl::mldsa44_sign as mldsa44_sign_imgd;
 pub use crate::bssl::mldsa44_sign_mu;
 pub use crate::bssl::mldsa44_verify;
 pub use crate::bssl::mldsa44_verify_mu;
+pub use crate::bssl::p384_public_from_private;
+pub use crate::bssl::p384_sign;
 pub use crate::bssl::sha384;
 pub use openprot_sha256_sw::Sha256;
 pub use openprot_sha256_sw::sha256;
@@ -87,11 +89,18 @@ pub const P256_PUBLIC_KEY_LEN: usize = 64;
 /// Length of a raw P-256 signature (`r || s`), in bytes.
 pub const P256_SIGNATURE_LEN: usize = 64;
 
+/// Length of a single P-384 scalar or coordinate (`x`, `y`, `r`, `s`, or `d`), in bytes.
+pub const P384_SCALAR_BYTES: usize = 48;
+
 /// Length of a raw P-384 public key (`x || y`), in bytes.
 pub const P384_PUBLIC_KEY_LEN: usize = 96;
 
 /// Length of a raw P-384 signature (`r || s`), in bytes.
 pub const P384_SIGNATURE_LEN: usize = 96;
+// LINT.ThenChange(//tools/tlvtool/src/bssl_wrapper.h)
+
+/// Little-endian 48-byte P-384 coordinate or signature scalar pair `(x, y)` or `(r, s)`.
+pub type P384PairLe = ([u8; P384_SCALAR_BYTES], [u8; P384_SCALAR_BYTES]);
 
 /// Length of an SLH-DSA-SHA2-128s public key (`PK.seed || PK.root`), in bytes.
 pub const SLHDSA128S_PUBLIC_KEY_LEN: usize = 32;
@@ -301,7 +310,7 @@ fn der_unsigned(value: &[u8]) -> Option<&[u8]> {
 // -----------------------------------------------------------------------------
 
 /// Splits a `2 * N`-byte `a || b` buffer into its two `N`-byte halves.
-fn split_halves<const N: usize, const M: usize>(data: &[u8; M]) -> ([u8; N], [u8; N]) {
+pub(crate) fn split_halves<const N: usize, const M: usize>(data: &[u8; M]) -> ([u8; N], [u8; N]) {
     const { assert!(M == 2 * N, "M must be exactly 2 * N bytes") };
     let (a, b) = data.split_at(N);
     (a.try_into().unwrap(), b.try_into().unwrap())
@@ -1493,5 +1502,44 @@ mod tests {
             to_hex(&hash_slices(HashAlgorithm::Sha3_512, &[b"abc"]).unwrap()),
             "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
         );
+    }
+
+    #[test]
+    fn test_bssl_p384_public_from_private_and_signing() {
+        // NIST P-384 generator G (d = 1) and order n (big-endian):
+        let gx_be = from_hex(
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        )
+        .unwrap();
+        let gy_be = from_hex(
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+        )
+        .unwrap();
+        let order_n: [u8; 48] = from_hex(
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        let mut priv_one = [0u8; 48];
+        priv_one[47] = 1;
+        let (gx_le, gy_le) = p384_public_from_private(&priv_one).unwrap();
+        assert_eq!(le_bytes(&gx_le).as_slice(), gx_be.as_slice());
+        assert_eq!(le_bytes(&gy_le).as_slice(), gy_be.as_slice());
+
+        // Reject zero and out-of-range scalars.
+        assert!(p384_public_from_private(&[0u8; 48]).is_err());
+        assert!(p384_public_from_private(&order_n).is_err());
+
+        let mut priv_be = [0u8; 48];
+        priv_be[0] = 0x12;
+        priv_be[47] = 0x34;
+        let digest = sha384(b"OpenPRoT P-384 test message").unwrap();
+        let ((r1, s1), (x1, y1)) = p384_sign(&priv_be, &digest).unwrap();
+        let ((r2, s2), (x2, y2)) = p384_sign(&priv_be, &digest).unwrap();
+        assert_eq!((x1, y1), (x2, y2));
+        assert_ne!((r1, s1), ([0u8; 48], [0u8; 48]));
+        assert_ne!((r2, s2), ([0u8; 48], [0u8; 48]));
     }
 }

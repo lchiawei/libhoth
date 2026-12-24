@@ -22,13 +22,16 @@
 extern "C" {
 #endif
 
-// Fixed wire sizes for ML-DSA-44 and digest primitives.
+// Fixed wire sizes for ML-DSA-44 and ECDSA P-384 primitives.
 // LINT.IfChange(bssl_wire_sizes)
 #define TLVTOOL_BSSL_MLDSA44_SEED_BYTES 32u
 #define TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES 1312u
 #define TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES 2420u
 #define TLVTOOL_BSSL_MLDSA44_MU_BYTES 64u
 
+#define TLVTOOL_BSSL_P384_SCALAR_BYTES 48u
+#define TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES 96u
+#define TLVTOOL_BSSL_P384_SIGNATURE_BYTES 96u
 #define TLVTOOL_BSSL_SHA256_BYTES 32u
 #define TLVTOOL_BSSL_SHA384_BYTES 48u
 #define TLVTOOL_BSSL_SHA512_BYTES 64u
@@ -107,6 +110,23 @@ int32_t tlvtool_bssl_mldsa44_verify(
     const uint8_t pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
     const uint8_t sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES], const uint8_t* msg,
     size_t msg_len);
+
+// Derives big-endian P-384 public coordinates `X || Y` from a 48-byte
+// big-endian private scalar in `[1, n - 1]`.
+// Output buffer must not alias input buffer.
+int32_t tlvtool_bssl_p384_public_from_private(
+    const uint8_t priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES],
+    uint8_t out_pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]);
+
+// Signs a 48-byte SHA-384 digest with a big-endian P-384 private scalar using
+// randomized `ECDSA_sign_p1363`, writing big-endian `r || s` to `out_sig_rs_be`
+// and big-endian `X || Y` to `out_pub_xy_be`.
+// Output buffers must not alias each other or any input buffer.
+int32_t tlvtool_bssl_p384_sign_p1363(
+    const uint8_t priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA384_BYTES],
+    uint8_t out_sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES],
+    uint8_t out_pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]);
 
 // Computes the digest of `num_slices` concatenated byte buffers using the
 // specified `alg` (`TLVTOOL_BSSL_HASH_*`), writing exactly `out_len` bytes to

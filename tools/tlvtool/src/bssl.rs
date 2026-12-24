@@ -16,12 +16,20 @@
 //! (`tools/tlvtool/src/bssl_wrapper.c`).
 //!
 //! All FFI functions exchange flat byte buffers and fixed-width `i32` status/alg
-//! values only (no C enum or BoringSSL struct ABI coupling).
+//! values only (no C enum or BoringSSL struct ABI coupling). At the ECDSA P-384
+//! boundary, this module converts between OpenPRoT little-endian wire order and
+//! BoringSSL standard big-endian order.
 
 use crate::crypto::MLDSA44_MU_BYTES;
 use crate::crypto::MLDSA44_PRIVATE_SEED_BYTES;
 use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
 use crate::crypto::MLDSA44_SIGNATURE_LEN;
+use crate::crypto::P384_PUBLIC_KEY_LEN;
+use crate::crypto::P384_SCALAR_BYTES;
+use crate::crypto::P384_SIGNATURE_LEN;
+use crate::crypto::P384PairLe;
+use crate::crypto::le_bytes;
+use crate::crypto::split_halves;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -53,6 +61,9 @@ const _: () = {
     assert!(MLDSA44_PUBLIC_KEY_LEN == 1312);
     assert!(MLDSA44_SIGNATURE_LEN == 2420);
     assert!(MLDSA44_MU_BYTES == 64);
+    assert!(P384_SCALAR_BYTES == 48);
+    assert!(P384_PUBLIC_KEY_LEN == 2 * P384_SCALAR_BYTES);
+    assert!(P384_SIGNATURE_LEN == 2 * P384_SCALAR_BYTES);
     assert!(BSSL_STATUS_ERR != BSSL_STATUS_INVALID);
     assert!(BSSL_STATUS_INVALID != BSSL_STATUS_OK);
     assert!(BSSL_STATUS_ERR != BSSL_STATUS_OK);
@@ -209,6 +220,14 @@ unsafe extern "C" {
         msg_len: usize,
     ) -> i32;
 
+    fn tlvtool_bssl_p384_public_from_private(priv_be: *const u8, out_pub_xy_be: *mut u8) -> i32;
+    fn tlvtool_bssl_p384_sign_p1363(
+        priv_be: *const u8,
+        digest: *const u8,
+        out_sig_rs_be: *mut u8,
+        out_pub_xy_be: *mut u8,
+    ) -> i32;
+
     fn tlvtool_bssl_hash_slices(
         alg: i32,
         slices: *const *const u8,
@@ -227,6 +246,12 @@ fn slice_ptr_len(slice: &[u8]) -> (*const u8, usize) {
     } else {
         (slice.as_ptr(), slice.len())
     }
+}
+
+/// Splits a 96-byte big-endian `A || B` buffer into OpenPRoT little-endian `(a_le, b_le)`.
+fn pair_be_to_le(buf: &[u8; P384_PUBLIC_KEY_LEN]) -> P384PairLe {
+    let (a_be, b_be) = split_halves::<P384_SCALAR_BYTES, P384_PUBLIC_KEY_LEN>(buf);
+    (le_bytes(&a_be), le_bytes(&b_be))
 }
 
 /// Derives an encoded 1312-byte ML-DSA-44 public key from a 32-byte private `seed`.
@@ -343,6 +368,49 @@ pub fn mldsa44_verify(
     // `msg_len` bytes (or null when `msg_len == 0`).
     let rc = unsafe { tlvtool_bssl_mldsa44_verify(pk.as_ptr(), sig.as_ptr(), msg_ptr, msg_len) };
     map_verify_status(rc)
+}
+
+/// Derives the OpenPRoT little-endian P-384 public key coordinates `(x_le, y_le)`
+/// from a 48-byte big-endian private scalar `private_scalar_be`.
+pub fn p384_public_from_private(private_scalar_be: &[u8; P384_SCALAR_BYTES]) -> Result<P384PairLe> {
+    let mut pub_xy_be = [0u8; P384_PUBLIC_KEY_LEN];
+    // SAFETY: `private_scalar_be` (48B) and `pub_xy_be` (96B) are valid, non-aliasing buffers.
+    let rc = unsafe {
+        tlvtool_bssl_p384_public_from_private(private_scalar_be.as_ptr(), pub_xy_be.as_mut_ptr())
+    };
+    if rc == BSSL_STATUS_OK {
+        Ok(pair_be_to_le(&pub_xy_be))
+    } else if rc == BSSL_STATUS_INVALID {
+        Err(anyhow!("P-384 private key scalar out of range [1, n-1]"))
+    } else {
+        Err(anyhow!(BsslBackendError))
+    }
+}
+
+/// Signs a 48-byte SHA-384 `digest` using `private_scalar_be` via BoringSSL
+/// randomized `ECDSA_sign_p1363`, returning OpenPRoT little-endian signature
+/// components `(r_le, s_le)` and public key `(x_le, y_le)`.
+pub fn p384_sign(
+    private_scalar_be: &[u8; P384_SCALAR_BYTES],
+    digest: &[u8; 48],
+) -> Result<(P384PairLe, P384PairLe)> {
+    let mut sig_rs_be = [0u8; P384_SIGNATURE_LEN];
+    let mut pub_xy_be = [0u8; P384_PUBLIC_KEY_LEN];
+    // SAFETY: `private_scalar_be` (48B), `digest` (48B), `sig_rs_be` (96B), and `pub_xy_be`
+    // (96B) are valid, non-aliasing buffers.
+    let rc = unsafe {
+        tlvtool_bssl_p384_sign_p1363(
+            private_scalar_be.as_ptr(),
+            digest.as_ptr(),
+            sig_rs_be.as_mut_ptr(),
+            pub_xy_be.as_mut_ptr(),
+        )
+    };
+    if rc == BSSL_STATUS_OK {
+        Ok((pair_be_to_le(&sig_rs_be), pair_be_to_le(&pub_xy_be)))
+    } else {
+        Err(anyhow!("BoringSSL ECDSA P-384 signing failed"))
+    }
 }
 
 /// Computes a multi-slice digest using any supported `HashAlgorithm`.
