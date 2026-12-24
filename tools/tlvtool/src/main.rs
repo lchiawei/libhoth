@@ -16,8 +16,10 @@
 
 use argh::FromArgs;
 use std::process::ExitCode;
+use tlvtool::cli::ImgDescArgs;
 use tlvtool::cli::InspectArgs;
 use tlvtool::cli::KrrArgs;
+use tlvtool::cli::handle_imgdesc;
 use tlvtool::cli::handle_inspect;
 use tlvtool::cli::handle_krr;
 
@@ -36,12 +38,14 @@ pub struct Cli {
 #[argh(subcommand)]
 pub enum Commands {
     Krr(KrrArgs),
+    ImgDesc(ImgDescArgs),
     Inspect(InspectArgs),
 }
 
 pub fn run_command(command: Commands) -> anyhow::Result<String> {
     match command {
         Commands::Krr(krr) => handle_krr(krr),
+        Commands::ImgDesc(imgdesc) => handle_imgdesc(imgdesc),
         Commands::Inspect(args) => handle_inspect(args),
     }
 }
@@ -78,5 +82,9 @@ mod tests {
         let cli_inspect = Cli::from_args(&["tlvtool"], &["inspect", "file.bin"])
             .expect("Failed to parse inspect");
         assert!(matches!(cli_inspect.command, Commands::Inspect(_)));
+
+        let cli_imgdesc = Cli::from_args(&["tlvtool"], &["imgdesc", "prepare", "layout.json"])
+            .expect("Failed to parse imgdesc");
+        assert!(matches!(cli_imgdesc.command, Commands::ImgDesc(_)));
     }
 }
