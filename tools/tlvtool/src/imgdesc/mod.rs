@@ -19,6 +19,7 @@ pub(crate) mod config;
 pub(crate) mod verifier;
 
 pub use composer::compose_flash_image;
+pub use composer::stamp_descriptor_into_image;
 
 pub use config::ImgDescConfig;
 pub use config::MeasurementConfig;
