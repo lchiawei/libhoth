@@ -55,6 +55,10 @@ pub use streaming::read_pkey_from_span;
 pub use streaming::stream_and_validate_imgc;
 pub use streaming::stream_and_validate_imgd_prefix;
 pub use streaming::summarize_pkey;
+pub use streaming::verify_authorized_sigcs_streaming;
+pub use streaming::verify_descriptor_streaming;
+pub use streaming::verify_krr_authorized_spans_streaming;
+pub use streaming::verify_self_consistent_sigcs_streaming;
 
 pub use validator::MAX_UNKNOWN_CHILDREN;
 pub use validator::cast_exact_leaf;
@@ -643,6 +647,18 @@ pub trait DescriptorVerifier {
         imgd: &TlvItem<'_, ImageDescriptor>,
         sigc: &TlvItem<'_, SignatureContainer>,
     ) -> Result<(), ValidationError>;
+
+    /// Evaluates authorization policy (`1-of-N` `SIGC` / `KROT` `KFIP` / `IDDG` or
+    /// self-consistent verification) over streamed `sigc_spans` read from `source`, enforcing
+    /// [`key_domain_allowed`] with `expected_key_domain`.
+    fn verify_streamed_signatures<S: DescriptorSource + ?Sized>(
+        &self,
+        source: &S,
+        imgd: &TlvItem<'_, ImageDescriptor>,
+        sigc_spans: &[SigcSpan],
+        expected_key_domain: Option<KeyDomain>,
+        work_buf: &mut [u32],
+    ) -> Result<VerifiedSigcInfo, ValidationError>;
 }
 
 /// Descriptor-signing trait: signs `IMGD` bytes and emits a detached `SIGC` TLV container.
@@ -892,15 +908,19 @@ mod tests {
     use crate::test_mock_mldsa44::mock_mldsa44_sign;
     use crate::test_mock_mldsa44::mock_mldsa44_verify;
     use crate::test_mock_mldsa44::mock_sha384;
+    use crypto_tlv::HybridP256MlDsa44Fingerprint;
     use crypto_tlv::HybridP256MlDsa44PublicMaterial;
     use crypto_tlv::HybridP256MlDsa44Signature;
+    use crypto_tlv::HybridP384MlDsa44Fingerprint;
     use crypto_tlv::HybridP384MlDsa44PublicMaterial;
     use crypto_tlv::HybridP384MlDsa44Signature;
+    use crypto_tlv::MlDsa44Fingerprint;
     use crypto_tlv::MlDsa44PublicMaterial;
     use crypto_tlv::MlDsa44Signature;
     use crypto_tlv::P256Fingerprint;
     use crypto_tlv::P256PublicMaterial;
     use crypto_tlv::P256Signature;
+    use crypto_tlv::P384Fingerprint;
     use crypto_tlv::P384PublicMaterial;
     use crypto_tlv::P384Signature;
     use crypto_tlv::PublicKey;
@@ -4201,6 +4221,861 @@ mod tests {
             )
             .err(),
             Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+    }
+
+    struct SelfVerifier;
+
+    impl DescriptorVerifier for SelfVerifier {
+        fn verify_signature_container(
+            &self,
+            imgd: &TlvItem<'_, ImageDescriptor>,
+            sigc: &TlvItem<'_, SignatureContainer>,
+        ) -> Result<(), ValidationError> {
+            verify_imgd_sigc_with_crypto(&MockCrypto, imgd, sigc)
+        }
+
+        fn verify_streamed_signatures<S: DescriptorSource + ?Sized>(
+            &self,
+            source: &S,
+            imgd: &TlvItem<'_, ImageDescriptor>,
+            sigc_spans: &[SigcSpan],
+            expected_key_domain: Option<KeyDomain>,
+            work_buf: &mut [u32],
+        ) -> Result<VerifiedSigcInfo, ValidationError> {
+            verify_self_consistent_sigcs_streaming(
+                source,
+                self,
+                imgd,
+                expected_key_domain,
+                sigc_spans,
+                work_buf,
+            )
+        }
+    }
+
+    struct KrrVerifier<'a>(&'a TlvItem<'a, KeyRotationRecord>);
+
+    impl DescriptorVerifier for KrrVerifier<'_> {
+        fn verify_signature_container(
+            &self,
+            imgd: &TlvItem<'_, ImageDescriptor>,
+            sigc: &TlvItem<'_, SignatureContainer>,
+        ) -> Result<(), ValidationError> {
+            verify_imgd_sigc_with_crypto(&MockCrypto, imgd, sigc)
+        }
+
+        fn verify_streamed_signatures<S: DescriptorSource + ?Sized>(
+            &self,
+            source: &S,
+            imgd: &TlvItem<'_, ImageDescriptor>,
+            sigc_spans: &[SigcSpan],
+            expected_key_domain: Option<KeyDomain>,
+            work_buf: &mut [u32],
+        ) -> Result<VerifiedSigcInfo, ValidationError> {
+            let mut authorized = [AuthorizedSigc::default(); MAX_STREAMED_SIGCS];
+            verify_krr_authorized_spans_streaming(
+                source,
+                self,
+                &MockCrypto,
+                self.0,
+                imgd,
+                expected_key_domain,
+                sigc_spans,
+                work_buf,
+                &mut authorized,
+            )
+        }
+    }
+
+    #[test]
+    fn test_happy_path_mldsa44_and_hybrid_m4p3() {
+        let mut flash = [0xAAu8; 0x5000];
+        flash[0x0000..0x2000].fill(0x11);
+        flash[0x4000..0x5000].fill(0x22);
+
+        let mut imgd_buf = [0u32; 256];
+        let imgd_bytes = build_valid_imgd(&mut imgd_buf, &flash);
+        let pk_x = [0x33u8; 48];
+        let pk_y = [0x44u8; 48];
+        let seed = [0x77u8; 32];
+
+        let validator = TestValidator {
+            expected_offset: Some(0x2000),
+            flash_size: Some(0x5000),
+        };
+        let hasher = SliceHasher(&flash);
+        let mut s_imgd_buf = [0u32; MAX_FIRMWARE_IMGD_WORDS];
+        let mut s_work_buf = [0u32; SIGC_WORK_WORDS];
+        let mut s_spans = [SigcSpan::default(); MAX_STREAMED_SIGCS];
+
+        let imgd_data = TlvData::overlay_bytes(imgd_bytes).unwrap();
+        let imgd_item = imgd_data.iter::<ImageDescriptor>().next().unwrap();
+
+        // 1. Pure ML44:
+        let mldsa_pk = mock_mldsa44_pub_from_seed(&seed);
+        let mldsa_sig = mock_mldsa44_sign(&mldsa_pk, imgd_bytes);
+        let mut ml44_buf = [0u32; 1536];
+        let (_, mut b) = TlvBuilder::new::<ImageDescriptorContainer>(&mut ml44_buf).unwrap();
+        b.add_copy(&imgd_item).unwrap();
+        b.add_in::<SignatureContainer, _>(|_, sb| {
+            sb.add_in::<PublicKey, _>(|pkey, pb| {
+                pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+                let k = pb.add::<MlDsa44PublicMaterial>()?;
+                k.mldsa = mldsa_pk;
+                Ok(())
+            })?;
+            sb.add_in::<Signature, _>(|_, sigb| {
+                let sig = sigb.add::<MlDsa44Signature>()?;
+                sig.mldsa = mldsa_sig;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let ml44_bytes = b.finish().into_bytes(&ml44_buf).unwrap();
+        let (_, _, ml44_info) = verify_descriptor_streaming(
+            &SliceSource(ml44_bytes),
+            0,
+            &validator,
+            &SelfVerifier,
+            Some((&hasher, MeasurementScope::All)),
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+        assert_eq!(
+            ml44_info.verified_key.unwrap().key_type,
+            VerifiedKeyType::MlDsa44
+        );
+        assert_eq!(ml44_info.verified_measurement_groups, 2);
+
+        // No hasher reports 0 verified measurement groups; BootImmediateOnly reports 1:
+        let (_, _, no_hash_info) = verify_descriptor_streaming(
+            &SliceSource(ml44_bytes),
+            0,
+            &validator,
+            &SelfVerifier,
+            None::<(&SliceHasher<'_>, _)>,
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+        assert_eq!(no_hash_info.verified_measurement_groups, 0);
+        let (_, _, imm_info) = verify_descriptor_streaming(
+            &SliceSource(ml44_bytes),
+            0,
+            &validator,
+            &SelfVerifier,
+            Some((&hasher, MeasurementScope::BootImmediateOnly)),
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+        assert_eq!(imm_info.verified_measurement_groups, 1);
+
+        // 2. Hybrid M4P3 (ECDSA P-384 + ML-DSA-44):
+        let mut m4p3_buf = [0u32; 1536];
+        let (m4p3_bytes, _) = wrap_imgc_m4p3(
+            &mut m4p3_buf,
+            imgd_bytes,
+            &pk_x,
+            &pk_y,
+            &seed,
+            KeyDomain::PAYLOAD_PROD,
+        );
+        let (_, _, m4p3_info) = verify_descriptor_streaming(
+            &SliceSource(m4p3_bytes),
+            0,
+            &validator,
+            &SelfVerifier,
+            Some((&hasher, MeasurementScope::All)),
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+        assert_eq!(
+            m4p3_info.verified_key.unwrap().key_type,
+            VerifiedKeyType::HybridP384MlDsa44
+        );
+        assert_eq!(m4p3_info.verified_measurement_groups, 2);
+    }
+
+    #[test]
+    fn test_krot_kfip_tag_overloading_and_self_consistent_streaming() {
+        // 1. Overloaded tags P256, P384, ML44, M4P2, M4P3 under KFIP inside KROT carrying raw key words (no digest sub-TLV):
+        for tag in [
+            P256Fingerprint::TAG,
+            P384Fingerprint::TAG,
+            MlDsa44Fingerprint::TAG,
+            HybridP256MlDsa44Fingerprint::TAG,
+            HybridP384MlDsa44Fingerprint::TAG,
+        ] {
+            let mut buf = [0u32; 40];
+            // KROT fixed struct is 5 words (version + vendor[8] + family[8]).
+            let kfip_words = 1 + 2 + 16; // key_domain + alg hdr + 16 raw zero words (invalid child stream!)
+            buf[0] = KeyRotationRecord::TAG;
+            buf[1] = 5 + 2 + kfip_words;
+            buf[2] = 2; // version
+            buf[3..5].as_mut_bytes().copy_from_slice(b"GOOGLE\0\0");
+            buf[5..7].as_mut_bytes().copy_from_slice(b"FAM1\0\0\0\0");
+            buf[7] = KeyFingerprint::TAG;
+            buf[8] = kfip_words;
+            buf[9] = KeyDomain::PAYLOAD_PROD.0;
+            buf[10] = tag;
+            buf[11] = 16; // raw 16 zero words -> zero-length inner child header fails!
+            let total_words = 2 + (buf[1] as usize);
+            let krot = TlvData::overlay(&buf[..total_words])
+                .iter::<KeyRotationRecord>()
+                .next()
+                .unwrap();
+            assert_eq!(
+                validate_krot_structure(&krot),
+                Err(ValidationError::MalformedTlvStream)
+            );
+        }
+
+        // 2. verify_self_consistent_sigcs_streaming (valid, wrong-domain, and empty SIGC rejection):
+        let mut flash = [0xAAu8; 0x5000];
+        flash[0x0000..0x2000].fill(0x11);
+        flash[0x4000..0x5000].fill(0x22);
+        let mut imgd_buf = [0u32; 256];
+        let imgd_bytes = build_valid_imgd(&mut imgd_buf, &flash);
+        let validator = TestValidator {
+            expected_offset: Some(0x2000),
+            flash_size: Some(0x5000),
+        };
+        let pk_x = [0x33u8; 48];
+        let pk_y = [0x44u8; 48];
+        let seed = [0x55u8; 32];
+
+        let mut prod_imgc_buf = [0u32; 1536];
+        let (prod_imgc_bytes, _) = wrap_imgc_m4p3(
+            &mut prod_imgc_buf,
+            imgd_bytes,
+            &pk_x,
+            &pk_y,
+            &seed,
+            KeyDomain::PAYLOAD_PROD,
+        );
+        let prod_source = SliceSource(prod_imgc_bytes);
+        let mut prod_imgd_buf = [0u32; MAX_FIRMWARE_IMGD_WORDS];
+        let mut work_buf = [0u32; SIGC_WORK_WORDS];
+        let mut prod_spans = [SigcSpan::default(); MAX_STREAMED_SIGCS];
+        let (prod_imgd, prod_sigcs) = stream_and_validate_imgc(
+            &prod_source,
+            0,
+            &validator,
+            &mut prod_imgd_buf,
+            &mut work_buf,
+            &mut prod_spans,
+        )
+        .unwrap();
+        verify_self_consistent_sigcs_streaming(
+            &prod_source,
+            &SelfVerifier,
+            &prod_imgd,
+            None,
+            &prod_spans[..prod_sigcs],
+            &mut work_buf,
+        )
+        .unwrap();
+        verify_self_consistent_sigcs_streaming(
+            &prod_source,
+            &SelfVerifier,
+            &prod_imgd,
+            Some(KeyDomain::PAYLOAD_PROD),
+            &prod_spans[..prod_sigcs],
+            &mut work_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_self_consistent_sigcs_streaming(
+                &prod_source,
+                &SelfVerifier,
+                &prod_imgd,
+                Some(KeyDomain::BIOS_PROD),
+                &prod_spans[..prod_sigcs],
+                &mut work_buf,
+            ),
+            Err(ValidationError::KeyDomainMismatch)
+        );
+
+        let mut dev_imgc_buf = [0u32; 1536];
+        let (dev_imgc_bytes, _) = wrap_imgc_m4p3(
+            &mut dev_imgc_buf,
+            imgd_bytes,
+            &pk_x,
+            &pk_y,
+            &seed,
+            KeyDomain::PAYLOAD_DEV,
+        );
+        let dev_source = SliceSource(dev_imgc_bytes);
+        let mut dev_imgd_buf = [0u32; MAX_FIRMWARE_IMGD_WORDS];
+        let mut dev_spans = [SigcSpan::default(); MAX_STREAMED_SIGCS];
+        let (dev_imgd, dev_sigcs) = stream_and_validate_imgc(
+            &dev_source,
+            0,
+            &validator,
+            &mut dev_imgd_buf,
+            &mut work_buf,
+            &mut dev_spans,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_self_consistent_sigcs_streaming(
+                &dev_source,
+                &SelfVerifier,
+                &dev_imgd,
+                None,
+                &dev_spans[..dev_sigcs],
+                &mut work_buf,
+            ),
+            Err(ValidationError::KeyDomainMismatch)
+        );
+
+        assert_eq!(
+            verify_self_consistent_sigcs_streaming(
+                &prod_source,
+                &SelfVerifier,
+                &prod_imgd,
+                None,
+                &[],
+                &mut work_buf,
+            ),
+            Err(ValidationError::NoValidSignatureFound)
+        );
+    }
+
+    #[test]
+    fn test_krr_kfip_and_iddg_authorization_and_tamper_detection() {
+        let mut flash = [0xAAu8; 0x5000];
+        flash[0x0000..0x2000].fill(0x11);
+        flash[0x4000..0x5000].fill(0x22);
+
+        let mut imgd_buf = [0u32; 256];
+        let imgd_bytes = build_valid_imgd(&mut imgd_buf, &flash);
+        let pk_x = [0x33u8; 48];
+        let pk_y = [0x44u8; 48];
+        let seed = [0x55u8; 32];
+
+        let mut imgc_buf = [0u32; 1536];
+        let (imgc_bytes, mldsa_pk) = wrap_imgc_m4p3(
+            &mut imgc_buf,
+            imgd_bytes,
+            &pk_x,
+            &pk_y,
+            &seed,
+            KeyDomain::PAYLOAD_PROD,
+        );
+        let validator = TestValidator {
+            expected_offset: Some(0x2000),
+            flash_size: Some(0x5000),
+        };
+        let mut s_imgd_buf = [0u32; MAX_FIRMWARE_IMGD_WORDS];
+        let mut s_work_buf = [0u32; SIGC_WORK_WORDS];
+        let mut s_spans = [SigcSpan::default(); MAX_STREAMED_SIGCS];
+        let source = SliceSource(imgc_bytes);
+        let (imgd, sigc_count) = stream_and_validate_imgc(
+            &source,
+            0,
+            &validator,
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+        let imgd_digest = compute_imgd_digest(&imgd);
+
+        // Build KROT authorizing M4P3 key via KFIP:
+        let m4p3_pk = HybridP384MlDsa44PublicMaterial {
+            x: <[u32; 12]>::read_from_bytes(&pk_x).unwrap(),
+            y: <[u32; 12]>::read_from_bytes(&pk_y).unwrap(),
+            mldsa: mldsa_pk,
+        };
+        let kfip_hash = m4p3_pk.fingerprint_sha256();
+
+        let mut krot_buf = [0u32; 128];
+        let (krot, mut kb) = TlvBuilder::new::<KeyRotationRecord>(&mut krot_buf).unwrap();
+        krot.version = 2;
+        krot.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        krot.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        kb.add_in::<KeyFingerprint, _>(|kfip, fpb| {
+            kfip.key_domain = KeyDomain::PAYLOAD_PROD;
+            fpb.add_in::<HybridP384MlDsa44Fingerprint, _>(|_, eb| {
+                let d = eb.add::<Sha2_256Digest>()?;
+                d.data = kfip_hash;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let krot_bytes = kb.finish().into_bytes(&krot_buf).unwrap();
+        let krot_data = TlvData::overlay_bytes(krot_bytes).unwrap();
+        let krot_item = krot_data.iter::<KeyRotationRecord>().next().unwrap();
+        parse_and_validate_krr_root(krot_bytes).unwrap();
+
+        let mut auth_buf = [AuthorizedSigc::default(); MAX_STREAMED_SIGCS];
+        verify_krr_authorized_spans_streaming(
+            &source,
+            &KrrVerifier(&krot_item),
+            &MockCrypto,
+            &krot_item,
+            &imgd,
+            None,
+            &s_spans[..sigc_count],
+            &mut s_work_buf,
+            &mut auth_buf,
+        )
+        .unwrap();
+
+        // Unauthorized KROT (different key fingerprint):
+        let mut bad_krot_buf = [0u32; 128];
+        let (bad_krot, mut bkb) = TlvBuilder::new::<KeyRotationRecord>(&mut bad_krot_buf).unwrap();
+        bad_krot.version = 2;
+        bad_krot.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        bad_krot.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        bkb.add_in::<KeyFingerprint, _>(|kfip, fpb| {
+            kfip.key_domain = KeyDomain::PAYLOAD_PROD;
+            fpb.add_in::<HybridP384MlDsa44Fingerprint, _>(|_, eb| {
+                let d = eb.add::<Sha2_256Digest>()?;
+                d.data = [0x99u8; 32];
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let bad_krot_bytes = bkb.finish().into_bytes(&bad_krot_buf).unwrap();
+        let bad_krot_data = TlvData::overlay_bytes(bad_krot_bytes).unwrap();
+        let bad_krot_item = bad_krot_data.iter::<KeyRotationRecord>().next().unwrap();
+        assert_eq!(
+            verify_krr_authorized_spans_streaming(
+                &source,
+                &KrrVerifier(&bad_krot_item),
+                &MockCrypto,
+                &bad_krot_item,
+                &imgd,
+                None,
+                &s_spans[..sigc_count],
+                &mut s_work_buf,
+                &mut auth_buf,
+            ),
+            Err(ValidationError::UntrustedOrRevokedKey {
+                key_domain: KeyDomain::PAYLOAD_PROD
+            })
+        );
+
+        // Authorized via IDDG (ImgDescriptorDigest) even without matching KFIP:
+        let mut iddg_krot_buf = [0u32; 128];
+        let (iddg_krot, mut ikb) =
+            TlvBuilder::new::<KeyRotationRecord>(&mut iddg_krot_buf).unwrap();
+        iddg_krot.version = 2;
+        iddg_krot.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        iddg_krot.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        ikb.add_in::<ImgDescriptorDigest, _>(|_, idb| {
+            let d = idb.add::<Sha2_256Digest>()?;
+            d.data = imgd_digest;
+            Ok(())
+        })
+        .unwrap();
+        let iddg_krot_bytes = ikb.finish().into_bytes(&iddg_krot_buf).unwrap();
+        let iddg_krot_data = TlvData::overlay_bytes(iddg_krot_bytes).unwrap();
+        let iddg_krot_item = iddg_krot_data.iter::<KeyRotationRecord>().next().unwrap();
+        verify_krr_authorized_spans_streaming(
+            &source,
+            &KrrVerifier(&iddg_krot_item),
+            &MockCrypto,
+            &iddg_krot_item,
+            &imgd,
+            None,
+            &s_spans[..sigc_count],
+            &mut s_work_buf,
+            &mut auth_buf,
+        )
+        .unwrap();
+
+        // IDDG-pinned PROD descriptor signed with PAYLOAD_DEV key must fail KeyDomainMismatch:
+        let mut dev_imgc_buf = [0u32; 1536];
+        let (dev_imgc_bytes, _) = wrap_imgc_m4p3(
+            &mut dev_imgc_buf,
+            imgd_bytes,
+            &pk_x,
+            &pk_y,
+            &seed,
+            KeyDomain::PAYLOAD_DEV,
+        );
+        let dev_source = SliceSource(dev_imgc_bytes);
+        let mut dev_imgd_buf = [0u32; MAX_FIRMWARE_IMGD_WORDS];
+        let mut dev_spans = [SigcSpan::default(); MAX_STREAMED_SIGCS];
+        let (dev_imgd, dev_sigcs) = stream_and_validate_imgc(
+            &dev_source,
+            0,
+            &validator,
+            &mut dev_imgd_buf,
+            &mut s_work_buf,
+            &mut dev_spans,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_krr_authorized_spans_streaming(
+                &dev_source,
+                &KrrVerifier(&iddg_krot_item),
+                &MockCrypto,
+                &iddg_krot_item,
+                &dev_imgd,
+                None,
+                &dev_spans[..dev_sigcs],
+                &mut s_work_buf,
+                &mut auth_buf,
+            ),
+            Err(ValidationError::KeyDomainMismatch)
+        );
+
+        // Corrupt deferred region in flash: BootImmediateOnly succeeds (1 group), All fails!
+        flash[0x4000] ^= 0x01;
+        let hasher = SliceHasher(&flash);
+        assert_eq!(
+            verify_all_measurements(&imgd, &hasher, MeasurementScope::BootImmediateOnly),
+            Ok(1)
+        );
+        assert_eq!(
+            verify_all_measurements(&imgd, &hasher, MeasurementScope::All),
+            Err(ValidationError::RegionHashMismatch { group: 2 })
+        );
+    }
+
+    #[test]
+    fn test_krr_kfip_only_m4p3_ml44_fallback_and_vendor_mismatch() {
+        let mut flash = [0xAAu8; 0x5000];
+        flash[0x0000..0x2000].fill(0x11);
+        flash[0x4000..0x5000].fill(0x22);
+        let mut imgd_buf = [0u32; 256];
+        let imgd_bytes = build_valid_imgd(&mut imgd_buf, &flash);
+        let imgd_data = TlvData::overlay_bytes(imgd_bytes).unwrap();
+        let imgd_item = imgd_data.iter::<ImageDescriptor>().next().unwrap();
+        let validator = TestValidator {
+            expected_offset: Some(0x2000),
+            flash_size: Some(0x5000),
+        };
+        let mut s_imgd_buf = [0u32; MAX_FIRMWARE_IMGD_WORDS];
+        let mut s_work_buf = [0u32; SIGC_WORK_WORDS];
+        let mut s_spans = [SigcSpan::default(); MAX_STREAMED_SIGCS];
+
+        // 1. Single-bit flip in IMGD inside signed M4P3 IMGC fails signature verification:
+        let pk_x = [0x33u8; 48];
+        let pk_y = [0x44u8; 48];
+        let seed = [0x88u8; 32];
+        let mut m4p3_imgc_buf = [0u32; 1536];
+        let m4p3_imgc_len = wrap_imgc_m4p3(
+            &mut m4p3_imgc_buf,
+            imgd_bytes,
+            &pk_x,
+            &pk_y,
+            &seed,
+            KeyDomain::PAYLOAD_PROD,
+        )
+        .0
+        .len();
+        // Flip bit 0 of security_version inside the embedded IMGD (still structurally valid!):
+        let mut flipped = [0u32; 1536];
+        flipped[..m4p3_imgc_len / 4].copy_from_slice(&m4p3_imgc_buf[..m4p3_imgc_len / 4]);
+        // IMGC hdr (2w) + IMGD hdr (2w) + IMGD fixed (5w) + VERS hdr (2w) => security_version at word 11
+        flipped[11] ^= 1;
+        let flipped_source = SliceSource(&flipped.as_bytes()[..m4p3_imgc_len]);
+        let (flipped_imgd, flipped_sigcs) = stream_and_validate_imgc(
+            &flipped_source,
+            0,
+            &validator,
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_self_consistent_sigcs_streaming(
+                &flipped_source,
+                &SelfVerifier,
+                &flipped_imgd,
+                None,
+                &s_spans[..flipped_sigcs],
+                &mut s_work_buf,
+            ),
+            Err(ValidationError::InvalidEcdsaSignature)
+        );
+
+        // 2. True ML44 KFIP-only KRR (NO IDDG):
+        let mldsa_pk = mock_mldsa44_pub_from_seed(&seed);
+        let mldsa_sig = mock_mldsa44_sign(&mldsa_pk, imgd_bytes);
+
+        let mut ml44_imgc_buf = [0u32; 1536];
+        let (_, mut mb) = TlvBuilder::new::<ImageDescriptorContainer>(&mut ml44_imgc_buf).unwrap();
+        mb.add_copy(&imgd_item).unwrap();
+        mb.add_in::<SignatureContainer, _>(|_, sb| {
+            sb.add_in::<PublicKey, _>(|pkey, pb| {
+                pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+                let k = pb.add::<MlDsa44PublicMaterial>()?;
+                k.mldsa = mldsa_pk;
+                Ok(())
+            })?;
+            sb.add_in::<Signature, _>(|_, sigb| {
+                let s = sigb.add::<MlDsa44Signature>()?;
+                s.mldsa = mldsa_sig;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let ml44_imgc_bytes = mb.finish().into_bytes(&ml44_imgc_buf).unwrap();
+        let ml44_source = SliceSource(ml44_imgc_bytes);
+        let (ml44_imgd, ml44_sigcs) = stream_and_validate_imgc(
+            &ml44_source,
+            0,
+            &validator,
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+
+        let ml44_fp = MlDsa44PublicMaterial { mldsa: mldsa_pk }.fingerprint_sha256();
+        let mut ml44_krot_buf = [0u32; 128];
+        let (ml44_krot, mut mkb) =
+            TlvBuilder::new::<KeyRotationRecord>(&mut ml44_krot_buf).unwrap();
+        ml44_krot.version = 2;
+        ml44_krot.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        ml44_krot.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        mkb.add_in::<KeyFingerprint, _>(|kfip, fpb| {
+            kfip.key_domain = KeyDomain::PAYLOAD_PROD;
+            fpb.add_in::<MlDsa44Fingerprint, _>(|_, eb| {
+                let d = eb.add::<Sha2_256Digest>()?;
+                d.data = ml44_fp;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let ml44_krot_bytes = mkb.finish().into_bytes(&ml44_krot_buf).unwrap();
+        let ml44_krot_item = TlvData::overlay_bytes(ml44_krot_bytes)
+            .unwrap()
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+        let mut auth_buf = [AuthorizedSigc::default(); MAX_STREAMED_SIGCS];
+        verify_krr_authorized_spans_streaming(
+            &ml44_source,
+            &KrrVerifier(&ml44_krot_item),
+            &MockCrypto,
+            &ml44_krot_item,
+            &ml44_imgd,
+            None,
+            &s_spans[..ml44_sigcs],
+            &mut s_work_buf,
+            &mut auth_buf,
+        )
+        .unwrap();
+
+        // 3. True M4P3 KFIP-only KRR (NO IDDG) + 1-of-N fallback (1st SIGC rotated out, 2nd SIGC authorized):
+        let (r2, s2) = mock_ecdsa_p384_sign(&pk_x, &pk_y, imgd_bytes);
+        let mut multi_buf = [0u32; 3072];
+        let (_, mut multb) = TlvBuilder::new::<ImageDescriptorContainer>(&mut multi_buf).unwrap();
+        multb.add_copy(&imgd_item).unwrap();
+        // SIGC #1: rotated-out P384 key (not in KROT)
+        multb
+            .add_in::<SignatureContainer, _>(|_, sb| {
+                sb.add_in::<PublicKey, _>(|pkey, pb| {
+                    pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+                    let k = pb.add::<P384PublicMaterial>()?;
+                    k.x.as_mut_bytes().copy_from_slice(&[0x11u8; 48]);
+                    k.y.as_mut_bytes().copy_from_slice(&[0x22u8; 48]);
+                    Ok(())
+                })?;
+                sb.add_in::<Signature, _>(|_, sigb| {
+                    let s = sigb.add::<P384Signature>()?;
+                    s.r.as_mut_bytes().copy_from_slice(&[0x33u8; 48]);
+                    s.s.as_mut_bytes().copy_from_slice(&[0x44u8; 48]);
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        // SIGC #2: authorized M4P3 key
+        multb
+            .add_in::<SignatureContainer, _>(|_, sb| {
+                sb.add_in::<PublicKey, _>(|pkey, pb| {
+                    pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+                    let k = pb.add::<HybridP384MlDsa44PublicMaterial>()?;
+                    k.x.as_mut_bytes().copy_from_slice(&pk_x);
+                    k.y.as_mut_bytes().copy_from_slice(&pk_y);
+                    k.mldsa = mldsa_pk;
+                    Ok(())
+                })?;
+                sb.add_in::<Signature, _>(|_, sigb| {
+                    let s = sigb.add::<HybridP384MlDsa44Signature>()?;
+                    s.r.as_mut_bytes().copy_from_slice(&r2);
+                    s.s.as_mut_bytes().copy_from_slice(&s2);
+                    s.mldsa = mldsa_sig;
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let multi_bytes = multb.finish().into_bytes(&multi_buf).unwrap();
+        let multi_source = SliceSource(multi_bytes);
+        let (multi_imgd, multi_sigcs) = stream_and_validate_imgc(
+            &multi_source,
+            0,
+            &validator,
+            &mut s_imgd_buf,
+            &mut s_work_buf,
+            &mut s_spans,
+        )
+        .unwrap();
+
+        let m4p3_fp = HybridP384MlDsa44PublicMaterial {
+            x: <[u32; 12]>::read_from_bytes(&pk_x).unwrap(),
+            y: <[u32; 12]>::read_from_bytes(&pk_y).unwrap(),
+            mldsa: mldsa_pk,
+        }
+        .fingerprint_sha256();
+        let mut m4p3_krot_buf = [0u32; 128];
+        let (m4p3_krot, mut hkb) =
+            TlvBuilder::new::<KeyRotationRecord>(&mut m4p3_krot_buf).unwrap();
+        m4p3_krot.version = 2;
+        m4p3_krot.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        m4p3_krot.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        hkb.add_in::<KeyFingerprint, _>(|kfip, fpb| {
+            kfip.key_domain = KeyDomain::PAYLOAD_PROD;
+            fpb.add_in::<HybridP384MlDsa44Fingerprint, _>(|_, eb| {
+                let d = eb.add::<Sha2_256Digest>()?;
+                d.data = m4p3_fp;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let m4p3_krot_bytes = hkb.finish().into_bytes(&m4p3_krot_buf).unwrap();
+        let m4p3_krot_item = TlvData::overlay_bytes(m4p3_krot_bytes)
+            .unwrap()
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+        verify_krr_authorized_spans_streaming(
+            &multi_source,
+            &KrrVerifier(&m4p3_krot_item),
+            &MockCrypto,
+            &m4p3_krot_item,
+            &multi_imgd,
+            None,
+            &s_spans[..multi_sigcs],
+            &mut s_work_buf,
+            &mut auth_buf,
+        )
+        .unwrap();
+
+        // 4. VendorOrFamilyMismatch rejected even when KFIP matches:
+        let mut bad_vf_buf = [0u32; 128];
+        let (bad_vf, mut vfb) = TlvBuilder::new::<KeyRotationRecord>(&mut bad_vf_buf).unwrap();
+        bad_vf.version = 2;
+        bad_vf.image_vendor = ImageVendor {
+            name: *b"OTHER\0\0\0",
+        };
+        bad_vf.image_family = ImageFamily {
+            name: *b"FAM1\0\0\0\0",
+        };
+        vfb.add_in::<KeyFingerprint, _>(|kfip, fpb| {
+            kfip.key_domain = KeyDomain::PAYLOAD_PROD;
+            fpb.add_in::<HybridP384MlDsa44Fingerprint, _>(|_, eb| {
+                let d = eb.add::<Sha2_256Digest>()?;
+                d.data = m4p3_fp;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let bad_vf_bytes = vfb.finish().into_bytes(&bad_vf_buf).unwrap();
+        let bad_vf_item = TlvData::overlay_bytes(bad_vf_bytes)
+            .unwrap()
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            verify_krr_authorized_spans_streaming(
+                &multi_source,
+                &KrrVerifier(&bad_vf_item),
+                &MockCrypto,
+                &bad_vf_item,
+                &multi_imgd,
+                None,
+                &s_spans[..multi_sigcs],
+                &mut s_work_buf,
+                &mut auth_buf,
+            ),
+            Err(ValidationError::VendorOrFamilyMismatch)
+        );
+
+        // Wrong image_family must also fail VendorOrFamilyMismatch:
+        let mut bad_fam_buf = [0u32; 128];
+        let (bad_fam, mut fmb) = TlvBuilder::new::<KeyRotationRecord>(&mut bad_fam_buf).unwrap();
+        bad_fam.version = 2;
+        bad_fam.image_vendor = ImageVendor {
+            name: *b"GOOGLE\0\0",
+        };
+        bad_fam.image_family = ImageFamily {
+            name: *b"OTHER\0\0\0",
+        };
+        fmb.add_in::<KeyFingerprint, _>(|kfip, fpb| {
+            kfip.key_domain = KeyDomain::PAYLOAD_PROD;
+            fpb.add_in::<HybridP384MlDsa44Fingerprint, _>(|_, eb| {
+                let d = eb.add::<Sha2_256Digest>()?;
+                d.data = m4p3_fp;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let bad_fam_bytes = fmb.finish().into_bytes(&bad_fam_buf).unwrap();
+        let bad_fam_item = TlvData::overlay_bytes(bad_fam_bytes)
+            .unwrap()
+            .iter::<KeyRotationRecord>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            verify_krr_authorized_spans_streaming(
+                &multi_source,
+                &KrrVerifier(&bad_fam_item),
+                &MockCrypto,
+                &bad_fam_item,
+                &multi_imgd,
+                None,
+                &s_spans[..multi_sigcs],
+                &mut s_work_buf,
+                &mut auth_buf,
+            ),
+            Err(ValidationError::VendorOrFamilyMismatch)
         );
     }
 }
