@@ -54,6 +54,7 @@ use crypto_tlv::SignatureSignature;
 use crypto_tlv::SlhDsaPublicMaterial;
 use crypto_tlv::SlhDsaSignature;
 use imgdesc_tlv::ImageDescriptor;
+use imgdesc_tlv::ImageDescriptorExt;
 use imgdesc_tlv::ImageDomain;
 use imgdesc_tlv::ImageVersion;
 use imgdesc_tlv::ImageVersionExt;
@@ -731,6 +732,96 @@ fn validate_imgd_children(
     Ok(())
 }
 
+fn validate_region_non_overlap(imgd: &TlvItem<'_, ImageDescriptor>) -> Result<(), ValidationError> {
+    let mut i = 0usize;
+    for reg_a in imgd.region() {
+        let idx_a = u16::try_from(i).unwrap_or(u16::MAX);
+        let a = reg_a.data;
+        let a_end = a
+            .offset
+            .checked_add(a.size)
+            .ok_or(ValidationError::RegionOutOfBounds { index: idx_a })?;
+        let next_i = i
+            .checked_add(1)
+            .ok_or(ValidationError::MalformedTlvStream)?;
+        let mut j = 0usize;
+        for reg_b in imgd.region() {
+            if j >= next_i {
+                let idx_b = u16::try_from(j).unwrap_or(u16::MAX);
+                let b = reg_b.data;
+                let b_end = b
+                    .offset
+                    .checked_add(b.size)
+                    .ok_or(ValidationError::RegionOutOfBounds { index: idx_b })?;
+                if !(a_end <= b.offset || b_end <= a.offset) {
+                    return Err(ValidationError::RegionOverlap {
+                        index_a: idx_a,
+                        index_b: idx_b,
+                    });
+                }
+            }
+            j = j
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedTlvStream)?;
+        }
+        i = next_i;
+    }
+    Ok(())
+}
+
+/// Verifies that `group` has at least one measured region and that every region in `group`
+/// shares the same `measure_deferred` flag, returning that flag.
+pub(crate) fn check_group_deferred_flag(
+    imgd: &TlvItem<'_, ImageDescriptor>,
+    group: u32,
+) -> Result<bool, ValidationError> {
+    let mut expected_deferred: Option<bool> = None;
+    for reg in imgd.region() {
+        if reg.data.flags.measure() && reg.data.measurement_group == group {
+            let is_deferred = reg.data.flags.measure_deferred();
+            if let Some(prev) = expected_deferred {
+                if prev != is_deferred {
+                    return Err(ValidationError::InconsistentDeferredFlagInGroup { group });
+                }
+            } else {
+                expected_deferred = Some(is_deferred);
+            }
+        }
+    }
+    expected_deferred.ok_or(ValidationError::MeasurementGroupMismatch { group })
+}
+
+fn validate_meas_bijection(imgd: &TlvItem<'_, ImageDescriptor>) -> Result<(), ValidationError> {
+    let mut idx_m = 0usize;
+    for meas_a in imgd.measurement() {
+        let g = meas_a.data.measurement_group;
+        let next_m = idx_m
+            .checked_add(1)
+            .ok_or(ValidationError::MalformedTlvStream)?;
+        let mut idx_b = 0usize;
+        for meas_b in imgd.measurement() {
+            if idx_b >= next_m && meas_b.data.measurement_group == g {
+                return Err(ValidationError::DuplicateMeasurementGroup { group: g });
+            }
+            idx_b = idx_b
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedTlvStream)?;
+        }
+        check_group_deferred_flag(imgd, g)?;
+        idx_m = next_m;
+    }
+
+    for reg in imgd.region() {
+        if reg.data.flags.measure() {
+            let g = reg.data.measurement_group;
+            if !imgd.measurement().any(|m| m.data.measurement_group == g) {
+                return Err(ValidationError::MeasurementGroupMismatch { group: g });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates an `ImageDescriptor` (`IMGD`) item using default [`ValidationOptions`].
 pub fn validate_imgd_structure(
     imgd: &TlvItem<'_, ImageDescriptor>,
@@ -807,6 +898,8 @@ pub fn validate_imgd_structure_with_options(
         .ok_or(ValidationError::DescriptorRegionMissingOrInvalid)?;
 
     validate_imgd_children(imgd, options, desc_start, desc_end)?;
+    validate_region_non_overlap(imgd)?;
+    validate_meas_bijection(imgd)?;
     Ok(())
 }
 
