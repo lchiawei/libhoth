@@ -67,6 +67,21 @@ int32_t tlvtool_bssl_mldsa44_pub_from_seed(
     const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES],
     uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES]);
 
+// Computes the 64-byte FIPS 204 Pure ML-DSA-44 message representative `mu`
+// (empty context) for `msg` under the encoded 1312-byte public key `pk`.
+// Output buffer must not alias input buffers.
+int32_t tlvtool_bssl_mldsa44_compute_mu(
+    const uint8_t pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES], const uint8_t* msg,
+    size_t msg_len, uint8_t out_mu[TLVTOOL_BSSL_MLDSA44_MU_BYTES]);
+
+// Signs a pre-computed 64-byte ML-DSA-44 message representative `mu` using the
+// randomized BoringSSL algorithm with a 32-byte private `seed`.
+// Output buffer must not alias input buffers.
+int32_t tlvtool_bssl_mldsa44_sign_mu(
+    const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES],
+    const uint8_t mu[TLVTOOL_BSSL_MLDSA44_MU_BYTES],
+    uint8_t out_sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES]);
+
 // Derives the public key from `seed` and signs raw `msg` (empty context) using
 // the randomized BoringSSL ML-DSA-44 algorithm.
 // Output buffers must not alias each other or any input buffer.
@@ -74,6 +89,24 @@ int32_t tlvtool_bssl_mldsa44_sign(
     const uint8_t seed[TLVTOOL_BSSL_MLDSA44_SEED_BYTES], const uint8_t* msg,
     size_t msg_len, uint8_t out_pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
     uint8_t out_sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES]);
+
+// Verifies an encoded 2420-byte ML-DSA-44 `sig` over a 64-byte `mu` against
+// the encoded 1312-byte public key `pk`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if invalid
+// or key cannot be parsed, and TLVTOOL_BSSL_ERR (-1) on internal error.
+int32_t tlvtool_bssl_mldsa44_verify_mu(
+    const uint8_t pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
+    const uint8_t sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES],
+    const uint8_t mu[TLVTOOL_BSSL_MLDSA44_MU_BYTES]);
+
+// Verifies an encoded 2420-byte ML-DSA-44 `sig` over raw `msg` (empty context)
+// against the encoded 1312-byte public key `pk`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if invalid
+// or key cannot be parsed, and TLVTOOL_BSSL_ERR (-1) on internal error.
+int32_t tlvtool_bssl_mldsa44_verify(
+    const uint8_t pk[TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES],
+    const uint8_t sig[TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES], const uint8_t* msg,
+    size_t msg_len);
 
 // Computes the digest of `num_slices` concatenated byte buffers using the
 // specified `alg` (`TLVTOOL_BSSL_HASH_*`), writing exactly `out_len` bytes to

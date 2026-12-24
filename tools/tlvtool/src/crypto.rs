@@ -57,9 +57,13 @@ use serde::Serialize;
 pub use crate::bssl::BsslBackendError;
 pub use crate::bssl::ZeroizingBytes;
 pub use crate::bssl::ZeroizingVec;
+pub use crate::bssl::compute_mldsa44_mu;
 pub use crate::bssl::hash_slices;
 pub use crate::bssl::mldsa44_pub_from_seed;
 pub use crate::bssl::mldsa44_sign as mldsa44_sign_imgd;
+pub use crate::bssl::mldsa44_sign_mu;
+pub use crate::bssl::mldsa44_verify;
+pub use crate::bssl::mldsa44_verify_mu;
 pub use crate::bssl::sha384;
 pub use openprot_sha256_sw::Sha256;
 pub use openprot_sha256_sw::sha256;
@@ -950,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bssl_mldsa44_golden_vectors_and_signing() {
+    fn test_bssl_mldsa44_golden_vectors_and_roundtrip() {
         // Golden vector from BoringSSL / Wycheproof (`ML-DSA-44`):
         // seed = [0x2a; 32], message = b"Hello world".
         const SEED: [u8; MLDSA44_PRIVATE_SEED_BYTES] = [0x2a; MLDSA44_PRIVATE_SEED_BYTES];
@@ -965,17 +969,104 @@ mod tests {
             0xdd, 0x70, 0x23, 0xe3, 0x27, 0x08, 0x5f, 0x4c, 0x9d, 0xda, 0x41, 0x83, 0x9b, 0x7b,
             0x33, 0x57, 0xab, 0x9d,
         ];
+        const EXPECTED_MU: [u8; MLDSA44_MU_BYTES] = [
+            0x0b, 0xa2, 0xd9, 0x0b, 0xc4, 0xfa, 0x58, 0x77, 0x84, 0x4e, 0x47, 0xf7, 0x56, 0x3e,
+            0xef, 0xcc, 0xf6, 0x58, 0xf8, 0x98, 0xea, 0xf4, 0x19, 0x7b, 0x2a, 0x9a, 0x89, 0xd3,
+            0xdf, 0x68, 0x39, 0x55, 0xc7, 0x3a, 0x80, 0x89, 0x5a, 0xc0, 0xa5, 0x1c, 0xc9, 0x04,
+            0x9d, 0x44, 0xcd, 0xc1, 0xd1, 0xc5, 0x50, 0xef, 0x38, 0x70, 0xc1, 0x12, 0x6a, 0xfd,
+            0xb3, 0xd5, 0x2e, 0xe0, 0x57, 0xcb, 0xbc, 0xdd,
+        ];
+
         let mut pub_key = [0u8; MLDSA44_PUBLIC_KEY_LEN];
         mldsa44_pub_from_seed(&SEED, &mut pub_key).unwrap();
         assert_eq!(pub_key[..32], EXPECTED_PUB_PREFIX);
         assert_eq!(pub_key[MLDSA44_PUBLIC_KEY_LEN - 32..], EXPECTED_PUB_SUFFIX);
 
+        let mut mu = [0u8; MLDSA44_MU_BYTES];
+        compute_mldsa44_mu(&pub_key, MSG, &mut mu).unwrap();
+        assert_eq!(mu, EXPECTED_MU);
+
         let (derived_pk, sig_msg) = mldsa44_sign_imgd(&SEED, MSG).unwrap();
         assert_eq!(derived_pk, pub_key);
-        assert_ne!(sig_msg, [0u8; MLDSA44_SIGNATURE_LEN]);
+        assert_eq!(mldsa44_verify(&pub_key, &sig_msg, MSG), Ok(true));
+        assert_eq!(mldsa44_verify_mu(&pub_key, &sig_msg, &mu), Ok(true));
+
+        let mut sig_mu = [0u8; MLDSA44_SIGNATURE_LEN];
+        mldsa44_sign_mu(&SEED, &mu, &mut sig_mu).unwrap();
+        assert_eq!(mldsa44_verify(&pub_key, &sig_mu, MSG), Ok(true));
+        assert_eq!(mldsa44_verify_mu(&pub_key, &sig_mu, &mu), Ok(true));
 
         let (_, sig_empty) = mldsa44_sign_imgd(&SEED, &[]).unwrap();
-        assert_ne!(sig_empty, [0u8; MLDSA44_SIGNATURE_LEN]);
+        assert_eq!(mldsa44_verify(&pub_key, &sig_empty, &[]), Ok(true));
+
+        let mut bad_sig = sig_msg;
+        bad_sig[0] ^= 0x01;
+        assert_eq!(mldsa44_verify(&pub_key, &bad_sig, MSG), Ok(false));
+        assert_eq!(mldsa44_verify_mu(&pub_key, &bad_sig, &mu), Ok(false));
+        assert_eq!(
+            mldsa44_verify(&pub_key, &sig_msg, b"Hello worle"),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn test_wycheproof_mldsa44_kat_signature() {
+        // BoringSSL Wycheproof `mldsa_44_verify_test.json` tcId 1 ("baseline"),
+        // seed = [0x2a; 32], message = b"Hello world", empty context.
+        let mut pk = [0u8; MLDSA44_PUBLIC_KEY_LEN];
+        mldsa44_pub_from_seed(&[0x2a; MLDSA44_PRIVATE_SEED_BYTES], &mut pk).unwrap();
+        assert_eq!(
+            to_hex(&sha256(&pk)),
+            "d87f8ca136ac1aa55e2d6c4521680efb3a378cbb9bc0bfb446e9c60893931ea3"
+        );
+        let sig_hex = concat!(
+            "1aa69cb5ed35204534f25f40a17eb0d767f8981f5e7cec46d3bf3252bfc78e09d02ef0c82da6dde973611c849472890106158cb15ffa6ca891615e88",
+            "8efa0d2d8a121b75ca440228ad32991be34249620f158ffd6f74d7b03bf919218ce259b500808ec157ead67b56b79e9e6607eafb9227b8a30adbec08",
+            "7d35bc1aec2f1a0c4dd126dfcfb9fbf0bd74fb1e092495fa994ab5a7cd1333281aafe834694a6dc11e889c762b5645638e172dfab3060031ebcdc1fd",
+            "455d5de6050bf71b074a4dd34af5ebf15487651f0f13e5d3cee231b9b347810bfc418196df9d7231780c09171b9aae732bea27a1649d8c03220f417e",
+            "30a016b08ccb1d55c9337b4812e20e04523f5d29a760a01b3a80d76285521206481ee1e44df09a76913ba54ae50c8eb973a3ced73950fbf39c4c0c12",
+            "62a216821a442072c10cc82839ac57b898411be9e810f893272a2546ff7d1d920f146210efc2b4528bc98a099a398302d301fc1dea31b3d8ff78246a",
+            "66f690ef536b68e02bd7ea23a5378930dde7f1beb51749896a7944e5a40e6fbbb1f76c3fda09e32e0a58062c24cac7ddb8c1d2cbb352a81e336425c5",
+            "f551246db45ecd0ab29dac88cdebf51c60bebc2e27c974f56da12c1fec4f5745850429b607f5ed7cd821f2c91fc2dda8c2c8e8ec278d1b2a5bf50ec7",
+            "0c5623fc681b4d1dccff96b324cb53ff97470f9de177c2006a89af8f18603a6d4ea2625794695fe79cd30318a1e76307a4c2a353db1e076ad9b609a2",
+            "489b94cb6dd821c3af31046bb7a5d43d190e09fce4969fe4e93c8393975e64cb2d9c2294fc427ef5191c40937929b3b0e1b037e6b84cc0299d5af2b5",
+            "410118bfd88ef6491af6f21233390ca7a19f1576e6c5a10a673796905562075047896e3a2379f64dfbbc12b9bfe64939c2d05efbc5f6e4b5ca69ce1e",
+            "d4b7d25e8c835b0612b33e13ed7a8a7233b4b3d58eead0bc4c841acb65a5ec0ed45e2584c23c2a162392b5789c62358e4038864e20c10e10c67d940c",
+            "e78993178dbeb3de1fea1e50e7c29f4d7d938c3bfe50229ea040102f30d5b3a64cb8e13420065d54a1ac50a77383bdff3cae2340ebf15a1557fde897",
+            "007c1b67d04f19431ca00cb0f08db87e90e166e0f4ce6fd69c6ecef1b3f70d9eb601b57a7bf931057c2afe2d3567b6bbec7891c664713385122fdd78",
+            "9c1d5a8a9cfd491f407c16d0b0c5dfc53a6862208e264b981bf2ddbdd1d7db9729b5265c4c3868a947c982880bc55b786153b89ef3324067b35a928c",
+            "51236bcbe9f860ad9eee5644478f894a9fe78d26a5a17d482612f1cb9983b864e6fba84591c0f73b7b27918819d2121d4af640f533e2939d3da0f0aa",
+            "6b9df80837a80165ae8b7579715192eb0f6cca78a43d8ad8d7abb56d816e3af2de59b88bfdcf6767abfb043d3ae24223d05001953faa292671c57ade",
+            "1fe28988075ab8d14ac98363412bd694c40ae85b1f104afcd0f25aa590f57ba4f5dfdf613bf8594e3f54baadfdf50c0881af2475590758a23b7eee72",
+            "5513e4d1ea9f4630159c424a289f18a9879e5e173390f8e630f6ee2a6043d82a1983dc97c7acfea3b0c03e27e865d810d012daeec28dc454f59334ed",
+            "f24627d435701d329ff5e68d19bbdca5ef7d5e00204fa947d08f81cb6484cabe60989d2f61fbe70940f7e4f449b3fcb103a89143d74b15d72e7913dc",
+            "e9193a0b9c5a7b2a97bde6d7f396ae80b4b566f9f2e7345bc42ce3b002818e19f0f16416b850832cd02279ee8d58a381deaac09b1b4d4613f4d06680",
+            "5d2faea6716e015fe361c0526c6e4617a389ffdf930213c1dc0c4c905c3106a7517dce7abea7a9341132f8ad98de3e42f6b75809fff38f6eeafb9739",
+            "8e79d50a5622338763c4e45a88ddda7fb87ab7f5cec61109fdc1c5d4a16310275241fc34178028a49fd79581a05c3b6984eecd6cb9bd60a44da72600",
+            "f8f2604a4ff4578126194fb2269c8e6e71447445e8e80bf8c6063dbbf29c7ded58abbc0d2eed347bf495b6a9cbe68585a594aa0e65834bfbcccc3f6b",
+            "f42fe4ef42d86232c3fb1412dd0b5f8a0489958f5c3b883bf7851337a35b13dd2b6517626ff2d1064cd189beb402497dd6b8893d414dde7d1d51018c",
+            "7a83766a2d8a29b80e8f428237732f7ee5ba878163f0aa8af5b60533b4d4621a38fdc54383acb3325b5e876e21483eddcc64c419596e656d1557be31",
+            "b530ea66054f79d4f4a755f9ee33c84fed5d552ec5e2eccd061cf4c4b5c3c16a70a7baecccfc208d2430e78621c9ae5b0d080973b4e1df0a1f5c0415",
+            "db6d3c85f9ea9041e9a9abdde71d6776a522aa957f708b14a33eda10ebbab93bb8ec2b7a04679f38eb44fc558ee698d3c6937e0e647dce898d7599fe",
+            "f6de32ae4d52adc722443610b2126559756aa36f3c79696b99be3d908f780fcbaef33b215693634d63ce2a0777dfbbc899d2be72efdbafbc10aefb26",
+            "a1a63cdcfda00235b34db723c91624ee5f939024dfedba0863ad08f648767d41fc7fd6b317c51f4b1b87e21e07d488c9423581f9bbdae43e4d32b37e",
+            "8283960524f9a601ab69f5cd7fb01c9a8a5c64fe863519a1e9f3426398f691a96e1748491b4e209fca2ab29481a674621c797614ba16fbfdfd1a4184",
+            "e7f84667e720e6bcd9debef32c2b9e891a6e3c0423158f539838d8413e9fc707d5c65b23368b6edc95d9c3f8e20bbb844499311614945606c1487ef4",
+            "015d1e260fa8239abaa071be572163132bdb06ef21e31be0f9d4b6747134e4842bedcd3bf53b0d6f054693bc428e9a715d5a32a79e6a3cb8b81faf2c",
+            "04087d8816752637a2fe11eacb38341e024848562a29d4585e4ee56552ce9b1fad43b965a37bff8558921790ef0f4ac55bcac4327d1783f5e1e79bf0",
+            "1e96934bb4a8f5dd06c83bb70b2377189d622a106100f0cbdd38e34c0565900c616561161b3261859133f83893feb22b0bafc82cf4f0dbafde0648e2",
+            "f86260e6e747034e5cb3ece98087fbf74179c6306f0c460b5d609b9b3a66761472ee0b9dabb5dfa872d5c6bc9b33461a27b5427bd8833f874f479ecc",
+            "5f0a20304b9a75aacc82420a87af6469daaef53391ae8a25468e717dc47f464fce45a31147c0c4e12ac2f834567e4005b0827d13b3ec80cd8b7a9074",
+            "36e6624c6c8ac6a80add35cfa1a28872fb65cb3fa46894d116a052f19b5fe20c7ead10bd24d27ad2b5683f299d1193ec6d9ff3379f3b3e39cb999183",
+            "1f194af2041085508da4dcb7b8785cbdc4e04cf4d826d1ef4a11036e4c5803c3aaa7669b4dd3bc12ff888984e9bbdace0e772ab59332b47300334757",
+            "677578808e90929697a9cecfd6ed1b303d4250738a97a0aabac6d91e283a4b696f7181828493aec8cdcfe1eaecfc0227484957595badbcbfc8fa0000",
+            "00000000000000000000000000000000121f323e",
+        );
+        let sig: [u8; MLDSA44_SIGNATURE_LEN] = from_hex(sig_hex).unwrap().try_into().unwrap();
+        assert_eq!(mldsa44_verify(&pk, &sig, b"Hello world"), Ok(true));
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x01;
+        assert_eq!(mldsa44_verify(&pk, &bad_sig, b"Hello world"), Ok(false));
     }
 
     #[test]

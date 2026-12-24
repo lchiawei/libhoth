@@ -187,12 +187,26 @@ impl Drop for ZeroizingVec {
 
 unsafe extern "C" {
     fn tlvtool_bssl_mldsa44_pub_from_seed(seed: *const u8, out_pk: *mut u8) -> i32;
+    fn tlvtool_bssl_mldsa44_compute_mu(
+        pk: *const u8,
+        msg: *const u8,
+        msg_len: usize,
+        out_mu: *mut u8,
+    ) -> i32;
+    fn tlvtool_bssl_mldsa44_sign_mu(seed: *const u8, mu: *const u8, out_sig: *mut u8) -> i32;
     fn tlvtool_bssl_mldsa44_sign(
         seed: *const u8,
         msg: *const u8,
         msg_len: usize,
         out_pk: *mut u8,
         out_sig: *mut u8,
+    ) -> i32;
+    fn tlvtool_bssl_mldsa44_verify_mu(pk: *const u8, sig: *const u8, mu: *const u8) -> i32;
+    fn tlvtool_bssl_mldsa44_verify(
+        pk: *const u8,
+        sig: *const u8,
+        msg: *const u8,
+        msg_len: usize,
     ) -> i32;
 
     fn tlvtool_bssl_hash_slices(
@@ -230,6 +244,44 @@ pub fn mldsa44_pub_from_seed(
     }
 }
 
+/// Computes the 64-byte FIPS 204 Pure ML-DSA-44 message representative `mu`
+/// (empty context) over `msg` under `pk`.
+pub fn compute_mldsa44_mu(
+    pk: &[u8; MLDSA44_PUBLIC_KEY_LEN],
+    msg: &[u8],
+    out_mu: &mut [u8; MLDSA44_MU_BYTES],
+) -> Result<()> {
+    let (msg_ptr, msg_len) = slice_ptr_len(msg);
+    // SAFETY: `pk` (1312 bytes) and `out_mu` (64 bytes) are valid buffers; `msg_ptr` is
+    // valid for `msg_len` bytes (or null when `msg_len == 0`).
+    let rc = unsafe {
+        tlvtool_bssl_mldsa44_compute_mu(pk.as_ptr(), msg_ptr, msg_len, out_mu.as_mut_ptr())
+    };
+    if rc == BSSL_STATUS_OK {
+        Ok(())
+    } else {
+        Err(anyhow!("BoringSSL ML-DSA-44 prehash mu computation failed"))
+    }
+}
+
+/// Signs a pre-computed 64-byte ML-DSA-44 message representative `mu` with a
+/// 32-byte private `seed` using BoringSSL's randomized ML-DSA-44 signer.
+pub fn mldsa44_sign_mu(
+    seed: &[u8; MLDSA44_PRIVATE_SEED_BYTES],
+    mu: &[u8; MLDSA44_MU_BYTES],
+    out_sig: &mut [u8; MLDSA44_SIGNATURE_LEN],
+) -> Result<()> {
+    // SAFETY: `seed` (32 bytes), `mu` (64 bytes), and `out_sig` (2420 bytes) are valid,
+    // non-aliasing buffers matching the C wrapper contract.
+    let rc =
+        unsafe { tlvtool_bssl_mldsa44_sign_mu(seed.as_ptr(), mu.as_ptr(), out_sig.as_mut_ptr()) };
+    if rc == BSSL_STATUS_OK {
+        Ok(())
+    } else {
+        Err(anyhow!("BoringSSL ML-DSA-44 mu signing failed"))
+    }
+}
+
 /// Signs raw message bytes with a 32-byte ML-DSA-44 private `seed` using
 /// BoringSSL's randomized FIPS 204 Pure ML-DSA-44 signer (empty context),
 /// returning `(public_key, signature)`.
@@ -256,6 +308,41 @@ pub fn mldsa44_sign(
     } else {
         Err(anyhow!("BoringSSL ML-DSA-44 signing failed"))
     }
+}
+
+fn map_verify_status(rc: i32) -> core::result::Result<bool, BsslBackendError> {
+    match rc {
+        BSSL_STATUS_OK => Ok(true),
+        BSSL_STATUS_INVALID => Ok(false),
+        _ => Err(BsslBackendError),
+    }
+}
+
+/// Verifies an encoded 2420-byte ML-DSA-44 `sig` over a pre-computed 64-byte
+/// `mu` against an encoded 1312-byte `pk`.
+pub fn mldsa44_verify_mu(
+    pk: &[u8; MLDSA44_PUBLIC_KEY_LEN],
+    sig: &[u8; MLDSA44_SIGNATURE_LEN],
+    mu: &[u8; MLDSA44_MU_BYTES],
+) -> core::result::Result<bool, BsslBackendError> {
+    // SAFETY: `pk` (1312B), `sig` (2420B), and `mu` (64B) are valid buffers matching the
+    // C wrapper contract.
+    let rc = unsafe { tlvtool_bssl_mldsa44_verify_mu(pk.as_ptr(), sig.as_ptr(), mu.as_ptr()) };
+    map_verify_status(rc)
+}
+
+/// Verifies an encoded 2420-byte ML-DSA-44 `sig` over raw `msg` bytes
+/// (empty context) against an encoded 1312-byte `pk`.
+pub fn mldsa44_verify(
+    pk: &[u8; MLDSA44_PUBLIC_KEY_LEN],
+    sig: &[u8; MLDSA44_SIGNATURE_LEN],
+    msg: &[u8],
+) -> core::result::Result<bool, BsslBackendError> {
+    let (msg_ptr, msg_len) = slice_ptr_len(msg);
+    // SAFETY: `pk` (1312B) and `sig` (2420B) are valid buffers; `msg_ptr` is valid for
+    // `msg_len` bytes (or null when `msg_len == 0`).
+    let rc = unsafe { tlvtool_bssl_mldsa44_verify(pk.as_ptr(), sig.as_ptr(), msg_ptr, msg_len) };
+    map_verify_status(rc)
 }
 
 /// Computes a multi-slice digest using any supported `HashAlgorithm`.
@@ -310,6 +397,45 @@ pub fn sha384(data: &[u8]) -> Result<[u8; 48]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_map_verify_status_codes() {
+        assert_eq!(map_verify_status(BSSL_STATUS_OK), Ok(true));
+        assert_eq!(map_verify_status(BSSL_STATUS_INVALID), Ok(false));
+        assert_eq!(map_verify_status(BSSL_STATUS_ERR), Err(BsslBackendError));
+        assert_eq!(map_verify_status(-99), Err(BsslBackendError));
+    }
+
+    #[test]
+    fn test_mldsa44_malformed_public_key_and_signature_rejected() {
+        // Under FIPS 204, ML-DSA-44 public key encoding (`rho || 10-bit t1`, 1312 bytes) is
+        // bijective over all 1312-byte arrays (`floor((q - 1) / 2^13) == 1023 == 2^10 - 1`),
+        // so `compute_mldsa44_mu` succeeds deterministically while verification against a bogus
+        // public key or malformed signature (e.g., all-0xFF hint/z bounds violation) must return
+        // `Ok(false)`, never `Err(BsslBackendError)`.
+        let all_ff_pk = [0xFFu8; MLDSA44_PUBLIC_KEY_LEN];
+        let all_zero_pk = [0x00u8; MLDSA44_PUBLIC_KEY_LEN];
+        let malformed_sig = [0xFFu8; MLDSA44_SIGNATURE_LEN];
+        let zero_sig = [0x00u8; MLDSA44_SIGNATURE_LEN];
+
+        let mut mu = [0u8; MLDSA44_MU_BYTES];
+        compute_mldsa44_mu(&all_ff_pk, b"msg", &mut mu).unwrap();
+        assert_eq!(
+            mldsa44_verify(&all_ff_pk, &malformed_sig, b"msg"),
+            Ok(false)
+        );
+        assert_eq!(
+            mldsa44_verify_mu(&all_ff_pk, &malformed_sig, &mu),
+            Ok(false)
+        );
+        assert_eq!(mldsa44_verify(&all_zero_pk, &zero_sig, b"msg"), Ok(false));
+
+        // Real signature verified under wrong/bogus public key must also return Ok(false).
+        let (real_pk, real_sig) =
+            mldsa44_sign(&[0x2Au8; MLDSA44_PRIVATE_SEED_BYTES], b"msg").unwrap();
+        assert_eq!(mldsa44_verify(&all_ff_pk, &real_sig, b"msg"), Ok(false));
+        assert_eq!(mldsa44_verify(&real_pk, &malformed_sig, b"msg"), Ok(false));
+    }
 
     #[test]
     fn test_zeroizing_bytes_and_vec_hygiene() {
