@@ -157,10 +157,32 @@ int32_t tlvtool_bssl_p384_verify_p1363(
 int32_t tlvtool_bssl_p384_validate_public_key(
     const uint8_t pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]);
 
-// Computes the digest of `num_slices` concatenated byte buffers using the
-// specified `alg` (`TLVTOOL_BSSL_HASH_*`), writing exactly `out_len` bytes to
-// `out_digest`.
-// Output buffer must not alias any input slice.
+// Validates that 96-byte big-endian signature scalars `r || s` satisfy
+// `1 <= r < n` and `1 <= s < n` for the P-384 (`secp384r1`) group order `n`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if out of
+// range, and TLVTOOL_BSSL_ERR (-1) on internal error.
+int32_t tlvtool_bssl_p384_validate_sig_scalars(
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES]);
+
+// Parses a DER-encoded SEC1 `ECPrivateKey` or PKCS#8 `PrivateKeyInfo` P-384
+// private key (requiring `secp384r1` and zero trailing bytes) and writes the
+// validated 48-byte big-endian private scalar to `out_priv_be`.
+// `der` and `out_priv_be` must not alias.
+int32_t tlvtool_bssl_p384_parse_private_key_der(
+    const uint8_t* der, size_t der_len,
+    uint8_t out_priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES]);
+
+// Parses a DER-encoded `ECDSA-Sig-Value` (`SEQUENCE { INTEGER r, INTEGER s }`)
+// with zero trailing bytes, validates `1 <= r < n` and `1 <= s < n` against
+// the P-384 group order, and writes 96-byte big-endian `r || s` to
+// `out_sig_rs_be`. `der` and `out_sig_rs_be` must not alias.
+int32_t tlvtool_bssl_p384_parse_sig_der(
+    const uint8_t* der, size_t der_len,
+    uint8_t out_sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES]);
+
+// Hashes `num_slices` byte buffers using the algorithm selected by `alg` and
+// writes the digest into `out_digest` (which must have exact length `out_len`
+// matching the digest size of `alg`).
 int32_t tlvtool_bssl_hash_slices(int32_t alg, const uint8_t* const* slices,
                                  const size_t* lens, size_t num_slices,
                                  uint8_t* out_digest, size_t out_len);

@@ -51,7 +51,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 // -----------------------------------------------------------------------------
-// BoringSSL-backed cryptographic primitives and FIPS 180-4 SHA2-256
+// FIPS 180-4 SHA2-256 (shared no_std) & BoringSSL-backed Host Primitives
 // -----------------------------------------------------------------------------
 
 pub use crate::bssl::BsslBackendError;
@@ -72,11 +72,11 @@ pub use crate::bssl::sha384;
 pub use openprot_sha256_sw::Sha256;
 pub use openprot_sha256_sw::sha256;
 
+/// Length of an ML-DSA-44 private seed, in bytes.
 // LINT.IfChange(bssl_wire_sizes)
-/// Length of an ML-DSA-44 private seed (`xi`), in bytes.
 pub const MLDSA44_PRIVATE_SEED_BYTES: usize = 32;
 
-/// Length of an ML-DSA-44 message representative (`mu`), in bytes.
+/// Length of an ML-DSA-44 message representative `mu`, in bytes.
 pub const MLDSA44_MU_BYTES: usize = 64;
 
 /// Length of an ML-DSA-44 public key, in bytes.
@@ -94,7 +94,7 @@ pub const P256_PUBLIC_KEY_LEN: usize = 64;
 /// Length of a raw P-256 signature (`r || s`), in bytes.
 pub const P256_SIGNATURE_LEN: usize = 64;
 
-/// Length of a single P-384 scalar or coordinate (`x`, `y`, `r`, `s`, or `d`), in bytes.
+/// Length of a P-384 private scalar or coordinate, in bytes.
 pub const P384_SCALAR_BYTES: usize = 48;
 
 /// Length of a raw P-384 public key (`x || y`), in bytes.
@@ -104,7 +104,7 @@ pub const P384_PUBLIC_KEY_LEN: usize = 96;
 pub const P384_SIGNATURE_LEN: usize = 96;
 // LINT.ThenChange(//tools/tlvtool/src/bssl_wrapper.h)
 
-/// Little-endian 48-byte P-384 coordinate or signature scalar pair `(x, y)` or `(r, s)`.
+/// Pair of 48-byte little-endian P-384 field elements (`(x_le, y_le)` or `(r_le, s_le)`).
 pub type P384PairLe = ([u8; P384_SCALAR_BYTES], [u8; P384_SCALAR_BYTES]);
 
 /// Length of an SLH-DSA-SHA2-128s public key (`PK.seed || PK.root`), in bytes.
@@ -594,6 +594,74 @@ pub fn parse_validated_p384_public_key(
         "P-384 public key point is not on the secp384r1 curve"
     );
     Ok((x, y))
+}
+
+/// Parses a P-384 signature from ASN.1 DER or raw 96-byte big-endian `r || s`,
+/// returning big-endian `(r, s)` scalars validated in `[1, n - 1]` via BoringSSL.
+pub fn parse_validated_p384_signature(
+    data: &[u8],
+) -> Result<([u8; P384_SCALAR_BYTES], [u8; P384_SCALAR_BYTES])> {
+    if let Ok(rs) = <&[u8; P384_SIGNATURE_LEN]>::try_from(data) {
+        // A 96-byte input can be either a raw IEEE P1363 signature (`r || s`)
+        // or a 96-byte ASN.1 DER `ECDSA-Sig-Value` (`0x30 0x5e ...`). Try
+        // strict DER first when the header matches, and fall back to raw P1363
+        // if DER parsing rejects it.
+        if rs[0] == DER_SEQUENCE
+            && rs[1] == 0x5e
+            && let Some(parsed) = crate::bssl::p384_parse_sig_der(data)
+                .context("BoringSSL failed while parsing DER P-384 signature")?
+        {
+            return Ok(parsed);
+        }
+        ensure!(
+            crate::bssl::p384_validate_sig_scalars(rs)
+                .context("BoringSSL failed while validating P-384 signature scalars")?,
+            "P-384 signature scalars r and s must be in [1, n - 1]"
+        );
+        return parse_p384_signature(rs);
+    }
+    if data.first() == Some(&DER_SEQUENCE) {
+        return crate::bssl::p384_parse_sig_der(data)
+            .context("BoringSSL failed while parsing DER P-384 signature")?
+            .context("Invalid DER-encoded P-384 signature");
+    }
+    Err(anyhow!("Expected 96-byte raw or DER P-384 signature"))
+}
+
+fn validate_p384_scalar_be(
+    scalar_be: ZeroizingBytes<P384_SCALAR_BYTES>,
+) -> Result<ZeroizingBytes<P384_SCALAR_BYTES>> {
+    let _ = crate::bssl::p384_public_from_private(&scalar_be)?;
+    Ok(scalar_be)
+}
+
+/// Parses a P-384 private key from:
+/// - 48-byte raw big-endian scalar
+/// - SEC1 DER (`ECPrivateKey` with `secp384r1` curve OID)
+/// - PKCS#8 DER (`PrivateKeyInfo` with `secp384r1` curve OID)
+/// - PEM-armoured SEC1 / PKCS#8 / hex private key
+pub fn parse_p384_private_key(data: &[u8]) -> Result<ZeroizingBytes<P384_SCALAR_BYTES>> {
+    if let Some(raw) = ZeroizingBytes::from_slice(data) {
+        return validate_p384_scalar_be(raw);
+    }
+    if let Some(scalar) = crate::bssl::p384_parse_private_key_der(data)
+        .context("BoringSSL failed while parsing P-384 private key DER")?
+    {
+        return Ok(scalar);
+    }
+    if let Some(decoded) = decode_pem_or_hex_secret(data) {
+        if let Some(raw) = ZeroizingBytes::from_slice(decoded.as_slice()) {
+            return validate_p384_scalar_be(raw);
+        }
+        if let Some(scalar) = crate::bssl::p384_parse_private_key_der(decoded.as_slice())
+            .context("BoringSSL failed while parsing P-384 private key DER")?
+        {
+            return Ok(scalar);
+        }
+    }
+    Err(anyhow!(
+        "Unrecognized P-384 private key encoding (expected 48-byte scalar, SEC1 DER/PEM, or PKCS#8 DER/PEM)"
+    ))
 }
 
 // -----------------------------------------------------------------------------
@@ -1531,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bssl_p384_public_from_private_and_signing() {
+    fn test_bssl_p384_vectors_signing_validation_and_private_key_parsing() {
         // NIST P-384 generator G (d = 1) and order n (big-endian):
         let gx_be = from_hex(
             "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
@@ -1541,11 +1609,13 @@ mod tests {
             "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
         )
         .unwrap();
-        let order_n: [u8; 48] = from_hex(
+        let order_n = from_hex(
             "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
         )
-        .unwrap()
-        .try_into()
+        .unwrap();
+        let n_minus_1 = from_hex(
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972",
+        )
         .unwrap();
 
         let mut priv_one = [0u8; 48];
@@ -1570,10 +1640,55 @@ mod tests {
         off_curve[95] ^= 0x01;
         assert!(parse_validated_p384_public_key(&off_curve).is_err());
 
-        // Reject zero and out-of-range scalars.
-        assert!(p384_public_from_private(&[0u8; 48]).is_err());
-        assert!(p384_public_from_private(&order_n).is_err());
+        // Validated signature parsing (raw 96B, 96B 0x30 0x5e DER vs raw, DER with sign pad, range):
+        let mut raw_sig = vec![0x33u8; 48];
+        raw_sig.extend_from_slice(&[0x44u8; 48]);
+        assert_eq!(
+            parse_validated_p384_signature(&raw_sig).unwrap(),
+            ([0x33u8; 48], [0x44u8; 48])
+        );
+        let mut raw_305e = vec![0x30u8; 96];
+        raw_305e[1] = 0x5e;
+        let (r_305e, s_305e) = parse_validated_p384_signature(&raw_305e).unwrap();
+        assert_eq!(r_305e[0], 0x30);
+        assert_eq!(r_305e[1], 0x5e);
+        assert_eq!(s_305e, [0x30u8; 48]);
 
+        let mut real_der_96 = vec![0x30, 0x5e, 0x02, 0x2d];
+        real_der_96.extend_from_slice(&[0x11u8; 45]);
+        real_der_96.extend_from_slice(&[0x02, 0x2d]);
+        real_der_96.extend_from_slice(&[0x22u8; 45]);
+        assert_eq!(real_der_96.len(), 96);
+        let (der_r, der_s) = parse_validated_p384_signature(&real_der_96).unwrap();
+        assert_eq!(&der_r[..3], &[0, 0, 0]);
+        assert_eq!(&der_r[3..], &[0x11u8; 45]);
+        assert_eq!(&der_s[..3], &[0, 0, 0]);
+        assert_eq!(&der_s[3..], &[0x22u8; 45]);
+
+        let mut der_n_minus_1 = vec![0x30, 0x36, 0x02, 0x31, 0x00];
+        der_n_minus_1.extend_from_slice(&n_minus_1);
+        der_n_minus_1.extend_from_slice(&[0x02, 0x01, 0x02]);
+        assert_eq!(
+            parse_validated_p384_signature(&der_n_minus_1)
+                .unwrap()
+                .0
+                .as_slice(),
+            n_minus_1.as_slice()
+        );
+        let mut der_r_eq_n = vec![0x30, 0x36, 0x02, 0x31, 0x00];
+        der_r_eq_n.extend_from_slice(&order_n);
+        der_r_eq_n.extend_from_slice(&[0x02, 0x01, 0x02]);
+        assert!(parse_validated_p384_signature(&der_r_eq_n).is_err());
+        let mut raw_r_eq_n = order_n.clone();
+        raw_r_eq_n.extend_from_slice(&[0x01u8; 48]);
+        assert!(parse_validated_p384_signature(&raw_r_eq_n).is_err());
+        assert!(parse_validated_p384_signature(&[0u8; 96]).is_err());
+        assert!(
+            parse_validated_p384_signature(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x00])
+                .is_err()
+        );
+
+        // Sign & verify roundtrip:
         let mut priv_be = [0u8; 48];
         priv_be[0] = 0x12;
         priv_be[47] = 0x34;
@@ -1597,6 +1712,66 @@ mod tests {
         let mut off_y = y1;
         off_y[0] ^= 0x01;
         assert_eq!(p384_verify_le(&x1, &off_y, &digest, &r1, &s1), Ok(false));
+
+        // Private key parsing: raw 48B, SEC1 DER/PEM, SEC1 with embedded pubkey, PKCS#8 DER/PEM:
+        assert_eq!(&*parse_p384_private_key(&priv_be).unwrap(), &priv_be);
+
+        let mut sec1_der = vec![0x30, 0x3e, 0x02, 0x01, 0x01, 0x04, 0x30];
+        sec1_der.extend_from_slice(&priv_be);
+        sec1_der.extend_from_slice(&[0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]);
+        assert_eq!(&*parse_p384_private_key(&sec1_der).unwrap(), &priv_be);
+        let sec1_pem = format!(
+            "-----BEGIN EC PRIVATE KEY-----\n{}\n-----END EC PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&sec1_der)
+        );
+        assert_eq!(
+            &*parse_p384_private_key(sec1_pem.as_bytes()).unwrap(),
+            &priv_be
+        );
+
+        let mut sec1_with_g = vec![0x30, 0x81, 0xa4, 0x02, 0x01, 0x01, 0x04, 0x30];
+        sec1_with_g.extend_from_slice(&priv_one);
+        sec1_with_g.extend_from_slice(&[
+            0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0xa1, 0x64, 0x03, 0x62, 0x00,
+            0x04,
+        ]);
+        sec1_with_g.extend_from_slice(&gx_be);
+        sec1_with_g.extend_from_slice(&gy_be);
+        assert_eq!(&*parse_p384_private_key(&sec1_with_g).unwrap(), &priv_one);
+        let mut sec1_bad_pub = sec1_with_g.clone();
+        sec1_bad_pub[8..56].copy_from_slice(&priv_be);
+        assert!(parse_p384_private_key(&sec1_bad_pub).is_err());
+
+        let mut pkcs8_der = vec![
+            0x30, 0x57, 0x02, 0x01, 0x00, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+            0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x04, 0x40,
+        ];
+        pkcs8_der.extend_from_slice(&sec1_der);
+        assert_eq!(&*parse_p384_private_key(&pkcs8_der).unwrap(), &priv_be);
+        let pkcs8_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&pkcs8_der)
+        );
+        assert_eq!(
+            &*parse_p384_private_key(pkcs8_pem.as_bytes()).unwrap(),
+            &priv_be
+        );
+        let mut pkcs8_trailing = pkcs8_der.clone();
+        pkcs8_trailing.push(0x00);
+        assert!(parse_p384_private_key(&pkcs8_trailing).is_err());
+
+        // Reject P-256 SEC1, ML-DSA-44 PKCS#8, out-of-range scalars:
+        let mut p256_sec1 = vec![0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+        p256_sec1.extend_from_slice(&[0x11u8; 32]);
+        p256_sec1.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        assert!(parse_p384_private_key(&p256_sec1).is_err());
+        assert!(parse_mldsa44_private_seed(&sec1_der).is_err());
+        assert!(parse_mldsa44_private_seed(&pkcs8_der).is_err());
+        assert!(parse_p384_private_key(&[0u8; 48]).is_err());
+        assert!(parse_p384_private_key(&[0xFFu8; 48]).is_err());
+        assert!(parse_p384_private_key(&order_n).is_err());
     }
 
     #[test]

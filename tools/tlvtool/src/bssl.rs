@@ -244,6 +244,17 @@ unsafe extern "C" {
         sig_rs_be: *const u8,
     ) -> i32;
     fn tlvtool_bssl_p384_validate_public_key(pub_xy_be: *const u8) -> i32;
+    fn tlvtool_bssl_p384_validate_sig_scalars(sig_rs_be: *const u8) -> i32;
+    fn tlvtool_bssl_p384_parse_private_key_der(
+        der: *const u8,
+        der_len: usize,
+        out_priv_be: *mut u8,
+    ) -> i32;
+    fn tlvtool_bssl_p384_parse_sig_der(
+        der: *const u8,
+        der_len: usize,
+        out_sig_rs_be: *mut u8,
+    ) -> i32;
 
     fn tlvtool_bssl_hash_slices(
         alg: i32,
@@ -490,6 +501,53 @@ pub(crate) fn p384_validate_public_key(
     // SAFETY: `pub_xy_be` is a valid 96-byte buffer.
     let rc = unsafe { tlvtool_bssl_p384_validate_public_key(pub_xy_be.as_ptr()) };
     map_verify_status(rc)
+}
+
+pub(crate) fn p384_validate_sig_scalars(
+    sig_rs_be: &[u8; P384_SIGNATURE_LEN],
+) -> core::result::Result<bool, BsslBackendError> {
+    // SAFETY: `sig_rs_be` is a valid 96-byte buffer.
+    let rc = unsafe { tlvtool_bssl_p384_validate_sig_scalars(sig_rs_be.as_ptr()) };
+    map_verify_status(rc)
+}
+
+pub(crate) fn p384_parse_private_key_der(
+    der: &[u8],
+) -> core::result::Result<Option<ZeroizingBytes<P384_SCALAR_BYTES>>, BsslBackendError> {
+    if der.is_empty() {
+        return Ok(None);
+    }
+    let mut out = ZeroizingBytes::zeroed();
+    // SAFETY: `der` is non-empty and valid for `der.len()` bytes; `out` is 48 valid bytes.
+    let rc = unsafe {
+        tlvtool_bssl_p384_parse_private_key_der(der.as_ptr(), der.len(), out.as_mut_ptr())
+    };
+    match rc {
+        BSSL_STATUS_OK => Ok(Some(out)),
+        BSSL_STATUS_INVALID => Ok(None),
+        _ => Err(BsslBackendError),
+    }
+}
+
+type P384PairBe = ([u8; P384_SCALAR_BYTES], [u8; P384_SCALAR_BYTES]);
+
+pub(crate) fn p384_parse_sig_der(
+    der: &[u8],
+) -> core::result::Result<Option<P384PairBe>, BsslBackendError> {
+    if der.is_empty() {
+        return Ok(None);
+    }
+    let mut rs_be = [0u8; P384_SIGNATURE_LEN];
+    // SAFETY: `der` is non-empty and valid for `der.len()` bytes; `rs_be` is 96 valid bytes.
+    let rc =
+        unsafe { tlvtool_bssl_p384_parse_sig_der(der.as_ptr(), der.len(), rs_be.as_mut_ptr()) };
+    match rc {
+        BSSL_STATUS_OK => Ok(Some(split_halves::<P384_SCALAR_BYTES, P384_SIGNATURE_LEN>(
+            &rs_be,
+        ))),
+        BSSL_STATUS_INVALID => Ok(None),
+        _ => Err(BsslBackendError),
+    }
 }
 
 /// Computes a multi-slice digest using any supported `HashAlgorithm`.

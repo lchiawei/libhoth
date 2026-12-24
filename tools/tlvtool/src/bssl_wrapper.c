@@ -650,6 +650,175 @@ cleanup:
   return status;
 }
 
+int32_t tlvtool_bssl_p384_validate_sig_scalars(
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES]) {
+  if (sig_rs_be == NULL) {
+    return TLVTOOL_BSSL_ERR;
+  }
+
+  ERR_set_mark();
+  EC_GROUP* group = EC_GROUP_new_by_curve_name(NID_secp384r1);
+  BIGNUM* r = NULL;
+  BIGNUM* s = NULL;
+  int32_t status = TLVTOOL_BSSL_INVALID;
+
+  if (group == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  const BIGNUM* order = EC_GROUP_get0_order(group);
+  if (order == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  r = BN_bin2bn(sig_rs_be, TLVTOOL_BSSL_P384_SCALAR_BYTES, NULL);
+  s = BN_bin2bn(sig_rs_be + TLVTOOL_BSSL_P384_SCALAR_BYTES,
+                TLVTOOL_BSSL_P384_SCALAR_BYTES, NULL);
+  if (r == NULL || s == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  if (ec_scalar_in_range(r, order) && ec_scalar_in_range(s, order)) {
+    status = TLVTOOL_BSSL_OK;
+  }
+
+cleanup:
+  BN_free(r);
+  BN_free(s);
+  EC_GROUP_free(group);
+  ERR_pop_to_mark();
+  return status;
+}
+
+static int extract_p384_private_scalar(
+    const EC_KEY* ec, uint8_t out_priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES]) {
+  if (ec == NULL) {
+    return 0;
+  }
+  const EC_GROUP* group = EC_KEY_get0_group(ec);
+  if (group == NULL || EC_GROUP_get_curve_name(group) != NID_secp384r1) {
+    return 0;
+  }
+  const BIGNUM* order = EC_GROUP_get0_order(group);
+  const BIGNUM* priv = EC_KEY_get0_private_key(ec);
+  if (!ec_scalar_in_range(priv, order)) {
+    return 0;
+  }
+  // If an embedded public key is present, require that it matches `priv * G`
+  // and lies on the curve.
+  if (EC_KEY_get0_public_key(ec) != NULL && EC_KEY_check_key(ec) != 1) {
+    return 0;
+  }
+  return BN_bn2bin_padded(out_priv_be, TLVTOOL_BSSL_P384_SCALAR_BYTES, priv) ==
+         1;
+}
+
+int32_t tlvtool_bssl_p384_parse_private_key_der(
+    const uint8_t* der, size_t der_len,
+    uint8_t out_priv_be[TLVTOOL_BSSL_P384_SCALAR_BYTES]) {
+  if (out_priv_be == NULL) {
+    return TLVTOOL_BSSL_ERR;
+  }
+  if (der == NULL) {
+    OPENSSL_cleanse(out_priv_be, TLVTOOL_BSSL_P384_SCALAR_BYTES);
+    return TLVTOOL_BSSL_ERR;
+  }
+  if (der_len == 0u) {
+    OPENSSL_cleanse(out_priv_be, TLVTOOL_BSSL_P384_SCALAR_BYTES);
+    return TLVTOOL_BSSL_INVALID;
+  }
+
+  ERR_set_mark();
+  EC_KEY* ec = NULL;
+  EVP_PKEY* pkey = NULL;
+  int32_t status = TLVTOOL_BSSL_INVALID;
+
+  // 1. Try RFC 5915 SEC1 ECPrivateKey (group == NULL requires curve OID).
+  CBS cbs;
+  CBS_init(&cbs, der, der_len);
+  ec = EC_KEY_parse_private_key(&cbs, NULL);
+  if (ec != NULL && CBS_len(&cbs) == 0u &&
+      extract_p384_private_scalar(ec, out_priv_be)) {
+    status = TLVTOOL_BSSL_OK;
+    goto cleanup;
+  }
+
+  // 2. Try RFC 5208 PKCS#8 PrivateKeyInfo, restricted strictly to P-384.
+  const EVP_PKEY_ALG* algs[1] = {EVP_pkey_ec_p384()};
+  pkey = EVP_PKEY_from_private_key_info(der, der_len, algs, 1u);
+  if (pkey != NULL &&
+      extract_p384_private_scalar(EVP_PKEY_get0_EC_KEY(pkey), out_priv_be)) {
+    status = TLVTOOL_BSSL_OK;
+  }
+
+cleanup:
+  EC_KEY_free(ec);
+  EVP_PKEY_free(pkey);
+  if (status != TLVTOOL_BSSL_OK) {
+    OPENSSL_cleanse(out_priv_be, TLVTOOL_BSSL_P384_SCALAR_BYTES);
+  }
+  ERR_pop_to_mark();
+  return status;
+}
+
+int32_t tlvtool_bssl_p384_parse_sig_der(
+    const uint8_t* der, size_t der_len,
+    uint8_t out_sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES]) {
+  if (out_sig_rs_be == NULL) {
+    return TLVTOOL_BSSL_ERR;
+  }
+  if (der == NULL) {
+    OPENSSL_cleanse(out_sig_rs_be, TLVTOOL_BSSL_P384_SIGNATURE_BYTES);
+    return TLVTOOL_BSSL_ERR;
+  }
+  if (der_len == 0u) {
+    OPENSSL_cleanse(out_sig_rs_be, TLVTOOL_BSSL_P384_SIGNATURE_BYTES);
+    return TLVTOOL_BSSL_INVALID;
+  }
+
+  ERR_set_mark();
+  EC_GROUP* group = EC_GROUP_new_by_curve_name(NID_secp384r1);
+  ECDSA_SIG* sig = NULL;
+  int32_t status = TLVTOOL_BSSL_INVALID;
+
+  if (group == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  const BIGNUM* order = EC_GROUP_get0_order(group);
+  if (order == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+
+  CBS cbs;
+  CBS_init(&cbs, der, der_len);
+  sig = ECDSA_SIG_parse(&cbs);
+  if (sig != NULL && CBS_len(&cbs) == 0u) {
+    const BIGNUM* r = ECDSA_SIG_get0_r(sig);
+    const BIGNUM* s = ECDSA_SIG_get0_s(sig);
+    if (ec_scalar_in_range(r, order) && ec_scalar_in_range(s, order)) {
+      if (BN_bn2bin_padded(out_sig_rs_be, TLVTOOL_BSSL_P384_SCALAR_BYTES, r) ==
+              1 &&
+          BN_bn2bin_padded(out_sig_rs_be + TLVTOOL_BSSL_P384_SCALAR_BYTES,
+                           TLVTOOL_BSSL_P384_SCALAR_BYTES, s) == 1) {
+        status = TLVTOOL_BSSL_OK;
+      } else {
+        status = TLVTOOL_BSSL_ERR;
+      }
+    }
+  }
+
+cleanup:
+  ECDSA_SIG_free(sig);
+  EC_GROUP_free(group);
+  if (status != TLVTOOL_BSSL_OK) {
+    OPENSSL_cleanse(out_sig_rs_be, TLVTOOL_BSSL_P384_SIGNATURE_BYTES);
+  }
+  ERR_pop_to_mark();
+  return status;
+}
+
 static const EVP_MD* select_evp_md(int32_t alg) {
   switch (alg) {
     case TLVTOOL_BSSL_HASH_SHA2_256:
