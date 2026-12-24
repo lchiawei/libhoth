@@ -14,10 +14,17 @@
 
 //! `ImageDescriptor` 2.0 (`IMGD` / `IMGC`) host tooling modules.
 
+pub(crate) mod builder;
 pub(crate) mod composer;
 pub(crate) mod config;
 pub(crate) mod verifier;
 
+pub use builder::ImgDescSignAlg;
+pub use builder::build_public_key_proto;
+pub use builder::build_sigc_proto;
+pub use builder::build_signature_proto;
+pub use builder::digest_byte_len;
+pub use builder::parse_hash_algorithm;
 pub use composer::compose_flash_image;
 pub use composer::stamp_descriptor_into_image;
 
