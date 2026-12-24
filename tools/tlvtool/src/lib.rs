@@ -20,6 +20,7 @@ mod bssl;
 pub mod builder;
 pub mod cli;
 pub mod crypto;
+pub mod imgdesc;
 pub mod inspect;
 pub mod signature;
 

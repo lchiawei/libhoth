@@ -1,0 +1,55 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `ImageDescriptor` 2.0 (`IMGD` / `IMGC`) host tooling modules.
+
+pub(crate) mod config;
+
+pub use config::NumberOrHex;
+pub use config::parse_image_domain;
+pub use config::parse_key_domain;
+
+use crate::bssl::BsslBackendError;
+use alloc::string::String;
+use openprot_imgdesc::ValidationError;
+
+/// Structured error returned by public `tlvtool::imgdesc` APIs.
+#[derive(Debug, thiserror::Error)]
+pub enum ImgDescError {
+    #[error("descriptor validation failed: {0:?}")]
+    Validation(ValidationError),
+    #[error("signature verification failed: {0:?}")]
+    SignatureVerificationFailed(ValidationError),
+    #[error(transparent)]
+    Crypto(#[from] BsslBackendError),
+    #[error(
+        "target descriptor region at 0x{start:08x}..0x{end:08x} is not erased (0xFF) and overwrite is disabled"
+    )]
+    RegionNotErased { start: usize, end: usize },
+    #[error("{0}")]
+    InvalidConfig(String),
+    #[error("{0}")]
+    Composer(String),
+    #[error("{0}")]
+    Krr(String),
+    #[error("{0}")]
+    Protobuf(String),
+    #[error("{0}")]
+    Tlv(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Convenience result alias for public `tlvtool::imgdesc` APIs.
+pub type ImgDescResult<T> = std::result::Result<T, ImgDescError>;
