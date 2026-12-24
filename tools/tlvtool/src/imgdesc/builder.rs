@@ -42,6 +42,7 @@ use crate::imgdesc::composer::compose_flash_image;
 use crate::imgdesc::composer::read_region_bytes;
 use crate::imgdesc::config::ImgDescConfig;
 use crate::imgdesc::config::MeasurementConfig;
+use crate::imgdesc::config::NumberOrHex;
 use crate::imgdesc::config::PublicKeyConfig;
 use crate::imgdesc::config::RegionConfig;
 use crate::imgdesc::config::SignatureContainerConfig;
@@ -72,10 +73,12 @@ use openprot_tlv::TlvData;
 use openprot_tlv::TlvHeader;
 use openprot_tlv::TlvObject;
 use openprot_tlv::TlvQuery;
+use openprot_tlv::word_size_of;
 use proto::imgdesc::ImageDescriptorContainerExt;
 use proto::imgdesc::ImageDescriptorExt;
 use std::path::Path;
 use std::path::PathBuf;
+use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
 /// Maximum total `IMGC` container size representable by a 16-bit TLV `word_len`
@@ -1148,16 +1151,37 @@ impl SignedImgDescBuilder {
     }
 }
 
-/// Validates and encodes a fixed 8-byte ASCII identifier (`image_vendor`, `image_family`, `Region.name`).
-fn validate_ascii_name_8(field: &str, s: &str) -> ImgDescResult<String> {
-    if s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_graphic()) {
+/// Validates and encodes a fixed 8-byte identifier (`image_vendor`, `image_family`, `Region.name`).
+fn encode_fixed_name_8(field: &str, s: &str, allow_non_ascii: bool) -> ImgDescResult<[u8; 8]> {
+    if !allow_non_ascii {
+        if s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ImgDescError::InvalidConfig(format!(
+                "{field} must be 1..=8 graphic ASCII characters (unless allow_non_ascii_names is enabled): '{s}'"
+            )));
+        }
+        let mut out = [0u8; 8];
+        out[..s.len()].copy_from_slice(s.as_bytes());
+        return Ok(out);
+    }
+
+    if let Some(hex_str) = s.strip_prefix("hex:") {
+        let raw = from_hex(hex_str)
+            .map_err(|e| ImgDescError::InvalidConfig(format!("Invalid hex in {field}: {e}")))?;
+        let arr: [u8; 8] = raw.try_into().map_err(|_| {
+            ImgDescError::InvalidConfig(format!("{field} 'hex:...' value must decode to 8 bytes"))
+        })?;
+        return Ok(arr);
+    }
+
+    if s.is_empty() || s.len() > 8 {
         return Err(ImgDescError::InvalidConfig(format!(
-            "{field} must be 1..=8 graphic ASCII characters: '{s}'"
+            "{field} must be 1..=8 bytes (got {} bytes; use 'hex:0000000000000000' for all-zero)",
+            s.len()
         )));
     }
-    let mut padded = String::from(s);
-    padded.push_str(&"\0".repeat(8 - s.len()));
-    Ok(padded)
+    let mut out = [0u8; 8];
+    out[..s.len()].copy_from_slice(s.as_bytes());
+    Ok(out)
 }
 
 /// Validates and NUL-pads the 16-byte `IMGD.identifier` (`"ImageDescriptor\0"` or `"SubImgDescriptor"`).
@@ -1361,10 +1385,10 @@ impl PreparedImgDesc {
 
 struct PreparedLayout {
     ident_padded: String,
-    vendor_padded: String,
-    family_padded: String,
+    vendor_bytes: [u8; 8],
+    family_bytes: [u8; 8],
     domain_proto: imgdesc_rust_proto::ImageDomain,
-    region_names: Vec<String>,
+    region_name_bytes: Vec<[u8; 8]>,
 }
 
 /// Builder that compiles an [`ImgDescConfig`] (`.json`) into an [`UnsignedImgDesc`]
@@ -1372,11 +1396,58 @@ struct PreparedLayout {
 pub struct ImgDescBuilder {
     config: ImgDescConfig,
     base_dir: Option<PathBuf>,
+    skip_signature_verification: bool,
+    skip_prebuilt_signatures: bool,
 }
 
 impl ImgDescBuilder {
     pub fn from_config(config: ImgDescConfig, base_dir: Option<PathBuf>) -> Self {
-        Self { config, base_dir }
+        Self {
+            config,
+            base_dir,
+            skip_signature_verification: false,
+            skip_prebuilt_signatures: false,
+        }
+    }
+
+    /// Opt out of cryptographic verification and key-domain checking of pre-populated
+    /// `config.signatures` during [`prepare`](Self::prepare).
+    pub fn skip_signature_verification(mut self, skip: bool) -> Self {
+        self.skip_signature_verification = skip;
+        self
+    }
+
+    /// Skip building and verifying `prebuilt_signed` from `config.signatures` during
+    /// [`prepare`](Self::prepare), producing only the unsigned `IMGD` (used by
+    /// `imgdesc prepare` when regenerating an unsigned descriptor from exported JSON).
+    pub fn skip_prebuilt_signatures(mut self, skip: bool) -> Self {
+        self.skip_prebuilt_signatures = skip;
+        self
+    }
+
+    pub fn descriptor_alignment(mut self, align: u32) -> Self {
+        self.config.descriptor_alignment = Some(NumberOrHex(align));
+        self
+    }
+
+    pub fn region_alignment(mut self, align: u32) -> Self {
+        self.config.region_alignment = Some(NumberOrHex(align));
+        self
+    }
+
+    pub fn write_protect_alignment(mut self, align: u32) -> Self {
+        self.config.write_protect_alignment = Some(NumberOrHex(align));
+        self
+    }
+
+    pub fn max_imgd_size(mut self, max_bytes: u32) -> Self {
+        self.config.max_imgd_size = Some(NumberOrHex(max_bytes));
+        self
+    }
+
+    pub fn allow_non_ascii_names(mut self, allow: bool) -> Self {
+        self.config.allow_non_ascii_names = allow;
+        self
     }
 
     pub fn from_json_str(json_str: &str, base_dir: Option<PathBuf>) -> ImgDescResult<Self> {
@@ -1418,10 +1489,17 @@ impl ImgDescBuilder {
                 self.config.descriptor_offset.0
             )));
         }
-        let vendor_padded =
-            validate_ascii_name_8("Image Vendor", &self.config.version.image_vendor)?;
-        let family_padded =
-            validate_ascii_name_8("Image Family", &self.config.version.image_family)?;
+        let allow_non_ascii = self.config.allow_non_ascii_names;
+        let vendor_bytes = encode_fixed_name_8(
+            "Image Vendor",
+            &self.config.version.image_vendor,
+            allow_non_ascii,
+        )?;
+        let family_bytes = encode_fixed_name_8(
+            "Image Family",
+            &self.config.version.image_family,
+            allow_non_ascii,
+        )?;
         let domain_proto = parse_image_domain(&self.config.version.image_domain)?;
         if let Some(iver_str) = &self.config.version.image_version
             && (iver_str.is_empty() || !iver_str.bytes().all(|b| (0x20..=0x7e).contains(&b)))
@@ -1434,13 +1512,17 @@ impl ImgDescBuilder {
             tw.validate()?;
         }
 
-        let mut region_names = Vec::with_capacity(self.config.regions.len());
+        let mut region_name_bytes = Vec::with_capacity(self.config.regions.len());
         let mut region_spans: Vec<(u32, u32)> = Vec::with_capacity(self.config.regions.len());
         let mut found_desc_region = false;
         let reg_align = precheck_opts.region_alignment;
         let wp_align = precheck_opts.write_protect_alignment;
         for (idx, reg) in self.config.regions.iter().enumerate() {
-            region_names.push(validate_ascii_name_8("Region Name", &reg.name)?);
+            region_name_bytes.push(encode_fixed_name_8(
+                "Region Name",
+                &reg.name,
+                allow_non_ascii,
+            )?);
             if reg.size.0 == 0 {
                 return Err(ImgDescError::InvalidConfig(format!(
                     "Region #{idx} ('{}') has zero size",
@@ -1511,10 +1593,10 @@ impl ImgDescBuilder {
 
         Ok(PreparedLayout {
             ident_padded,
-            vendor_padded,
-            family_padded,
+            vendor_bytes,
+            family_bytes,
             domain_proto,
-            region_names,
+            region_name_bytes,
         })
     }
 
@@ -1526,14 +1608,13 @@ impl ImgDescBuilder {
         let ts_lo = (self.config.version.image_timestamp & 0xFFFF_FFFF) as u32;
         let ts_hi = (self.config.version.image_timestamp >> 32) as u32;
 
+        // `imgdesc.proto` declares fixed 8-byte names as proto3 `string` fields for
+        // readability; we populate a valid UTF-8 8-byte placeholder and patch the raw
+        // 8-byte fields in-place so non-ASCII (`allow_non_ascii_names`) values work.
         let mut vers_proto = protobuf::proto!(imgdesc_rust_proto::PayloadVersion {
             security_version: self.config.version.security_version,
-            image_vendor: identity_rust_proto::ImageVendor {
-                name: layout.vendor_padded.as_str(),
-            },
-            image_family: identity_rust_proto::ImageFamily {
-                name: layout.family_padded.as_str(),
-            },
+            image_vendor: identity_rust_proto::ImageVendor { name: "________" },
+            image_family: identity_rust_proto::ImageFamily { name: "________" },
             image_domain: layout.domain_proto,
             image_timestamp: imgdesc_rust_proto::Timestamp {
                 lo: ts_lo,
@@ -1550,10 +1631,9 @@ impl ImgDescBuilder {
             .config
             .regions
             .iter()
-            .zip(&layout.region_names)
-            .map(|(reg, name)| {
+            .map(|reg| {
                 protobuf::proto!(imgdesc_rust_proto::Region {
-                    name: name.as_str(),
+                    name: "________",
                     offset: reg.offset.0,
                     size: reg.size.0,
                     measurement_group: reg.measurement_group,
@@ -1578,14 +1658,78 @@ impl ImgDescBuilder {
             pkey_protos.push(build_public_key_proto(pk_cfg)?);
         }
 
-        Ok(protobuf::proto!(imgdesc_rust_proto::ImageDescriptor {
+        let mut imgd_proto = protobuf::proto!(imgdesc_rust_proto::ImageDescriptor {
             identifier: layout.ident_padded.as_str(),
             descriptor_offset: self.config.descriptor_offset.0,
             version: vers_proto,
             region: region_protos.into_iter(),
             measurement: meas_protos.into_iter(),
             public_key: pkey_protos.into_iter(),
-        }))
+        });
+        if let Some(tw) = self.config.target_watchdog {
+            imgd_proto.set_target_watchdog(protobuf::proto!(imgdesc_rust_proto::TargetWatchdog {
+                initial_delay_seconds: tw.initial_delay_seconds,
+                watchdog_timeout_seconds: tw.watchdog_timeout_seconds,
+                hold_in_reset_microseconds: tw.hold_in_reset_microseconds,
+                disarm_after_seconds: tw.disarm_after_seconds,
+            }));
+        }
+        Ok(imgd_proto)
+    }
+
+    fn patch_encoded_fixed_names(
+        tlv_words: &mut [u32],
+        layout: &PreparedLayout,
+    ) -> ImgDescResult<()> {
+        let mut cur_word =
+            word_size_of::<TlvHeader>() + word_size_of::<proto::imgdesc::ImageDescriptor>();
+        let mut reg_idx = 0usize;
+        while cur_word < tlv_words.len() {
+            let hdr_end = cur_word.checked_add(2).ok_or_else(|| {
+                ImgDescError::Tlv("Child header offset overflow in encoded IMGD".to_string())
+            })?;
+            let hdr_words = tlv_words.get(cur_word..hdr_end).ok_or_else(|| {
+                ImgDescError::Tlv("Truncated child header in encoded IMGD".to_string())
+            })?;
+            let hdr = TlvHeader::read_from_bytes(hdr_words.as_bytes()).map_err(|_| {
+                ImgDescError::Tlv("Invalid child TlvHeader in encoded IMGD".to_string())
+            })?;
+            let payload_start = hdr_end;
+            let payload_end = payload_start
+                .checked_add(usize::from(hdr.word_len))
+                .ok_or_else(|| {
+                    ImgDescError::Tlv("Child payload offset overflow in encoded IMGD".to_string())
+                })?;
+            let payload_words = tlv_words
+                .get_mut(payload_start..payload_end)
+                .ok_or_else(|| {
+                    ImgDescError::Tlv("Truncated child payload in encoded IMGD".to_string())
+                })?;
+            if hdr.tag == proto::imgdesc::PayloadVersion::TAG {
+                let (vers_mut, _) =
+                    proto::imgdesc::PayloadVersion::mut_from_prefix(payload_words.as_mut_bytes())
+                        .map_err(|_| ImgDescError::Tlv("Undersized VERS payload".to_string()))?;
+                vers_mut.image_vendor.name = layout.vendor_bytes;
+                vers_mut.image_family.name = layout.family_bytes;
+            } else if hdr.tag == proto::imgdesc::Region::TAG {
+                let (reg_mut, _) =
+                    proto::imgdesc::Region::mut_from_prefix(payload_words.as_mut_bytes())
+                        .map_err(|_| ImgDescError::Tlv("Undersized REGN payload".to_string()))?;
+                let name_bytes = layout.region_name_bytes.get(reg_idx).ok_or_else(|| {
+                    ImgDescError::Tlv("More REGN items encoded than configured".to_string())
+                })?;
+                reg_mut.name = *name_bytes;
+                reg_idx += 1;
+            }
+            cur_word = payload_end;
+        }
+        if reg_idx != layout.region_name_bytes.len() {
+            return Err(ImgDescError::Tlv(format!(
+                "Encoded REGN count ({reg_idx}) did not match configured region count ({})",
+                layout.region_name_bytes.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Builds the unsigned `IMGD` (and optional composed flash image) from `self.config`.
@@ -1608,7 +1752,7 @@ impl ImgDescBuilder {
         };
 
         let imgd_proto = self.build_imgd_proto(&layout, composed_image.as_deref())?;
-        let tlv_words = openprot_tlv_proto_conv::message_to_tlv(
+        let mut tlv_words = openprot_tlv_proto_conv::message_to_tlv(
             imgdesc_descriptor::descriptor_set(),
             &imgd_proto,
         )
@@ -1617,16 +1761,29 @@ impl ImgDescBuilder {
                 "Failed to convert ImageDescriptor protobuf to TLV wire format: {e}"
             ))
         })?;
+        Self::patch_encoded_fixed_names(&mut tlv_words, &layout)?;
 
         let opts = self
             .config
             .validation_options_for_image(composed_image.as_deref())?;
         let unsigned = UnsignedImgDesc::from_bytes_with_options(tlv_words.as_bytes(), &opts)?;
 
+        let prebuilt_signed =
+            if !self.skip_prebuilt_signatures && !self.config.signatures.is_empty() {
+                let mut sb = SignedImgDescBuilder::new(unsigned.clone())
+                    .skip_signature_verification(self.skip_signature_verification);
+                for sigc_cfg in &self.config.signatures {
+                    sb = sb.add_signature_container(build_sigc_proto(sigc_cfg)?);
+                }
+                Some(sb.build_with_options(&opts)?)
+            } else {
+                None
+            };
+
         Ok(PreparedImgDesc {
             config: self.config,
             unsigned,
-            prebuilt_signed: None,
+            prebuilt_signed,
             composed_image,
         })
     }
@@ -1890,7 +2047,7 @@ mod tests {
             verify_imgd_sigc_with_crypto(&HostCrypto, &imgd_item, &sigc).unwrap();
         }
 
-        // Detached M4P3 (raw 96B big-endian P-384 + ML-DSA-44) & policy checks:
+        // Detached M4P3 (raw 96B big-endian P-384 + ML-DSA-44) & SignedImgDescBuilder:
         let ((r_le, s_le), (x_le, y_le)) = p384_sign(&ec_priv, unsigned.imgd_sha384()).unwrap();
         let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(&mldsa_seed, unsigned.as_bytes()).unwrap();
         let mut ec_pub_be = Vec::with_capacity(96);
