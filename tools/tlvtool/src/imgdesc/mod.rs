@@ -27,6 +27,7 @@ pub use config::RegionFlagsConfig;
 pub use config::SignatureContainerConfig;
 pub use config::SignatureDataConfig;
 pub use config::TargetWatchdogConfig;
+pub use config::export_imgdesc_json_config;
 pub use config::parse_image_domain;
 pub use config::parse_key_domain;
 pub use verifier::HostCrypto;

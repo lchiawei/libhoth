@@ -14,18 +14,36 @@
 
 //! JSON configuration schema and TLV-to-JSON exporter for `tlvtool imgdesc` (`layout.json`).
 
+use crate::crypto::to_hex;
 use crate::imgdesc::ImgDescError;
 use crate::imgdesc::ImgDescResult;
+use crate::imgdesc::verifier::stream_validate_standalone_imgc;
+use crate::imgdesc::with_aligned_tlv_bytes;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
+use openprot_imgdesc::DEFAULT_LOCKDOWN_ALIGNMENT;
+use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
+use openprot_imgdesc::REGION_ALIGNMENT;
 use openprot_imgdesc::ValidationOptions;
+use openprot_imgdesc::extract_ascii_name;
+use openprot_imgdesc::parse_single_root;
+use openprot_imgdesc::validate_imgd_structure_with_options;
+use openprot_tlv::TlvItem;
+use openprot_tlv::TlvQuery;
+use proto::imgdesc::ImageDescriptorContainerExt;
+use proto::imgdesc::ImageDescriptorExt;
+use proto::imgdesc::ImageVersionExt;
+use proto::imgdesc::MeasurementDigest;
+use proto::imgdesc::MeasurementExt;
+use proto::imgdesc::PayloadVersionExt;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use serde::de;
+use zerocopy::IntoBytes;
 
 /// A `u32` value that can be written in JSON as either an integer (`65536`) or a hex/decimal
 /// string (`"0x00010000"`, `"65536"`), and serializes back to `"0x{:08x}"`.
@@ -388,6 +406,19 @@ pub fn parse_image_domain(s: &str) -> ImgDescResult<imgdesc_rust_proto::ImageDom
     }
 }
 
+/// Formats an `imgdesc_tlv::ImageDomain` back to its canonical JSON string.
+pub fn format_image_domain(domain: proto::imgdesc::ImageDomain) -> ImgDescResult<String> {
+    match domain {
+        proto::imgdesc::ImageDomain::PROD => Ok("PROD".to_string()),
+        proto::imgdesc::ImageDomain::DEV => Ok("DEV".to_string()),
+        proto::imgdesc::ImageDomain::TEST => Ok("TEST".to_string()),
+        _ => Err(ImgDescError::InvalidConfig(format!(
+            "Unsupported ImageDomain raw value: 0x{:08x}",
+            domain.0
+        ))),
+    }
+}
+
 /// Parses a `KeyDomain` string for `imgdesc` (`prod`, `dev`, `test`, `bios_prod`, `bios_dev`,
 /// `rotr`, `authz_cmd` / `acmd`, case-insensitive).
 pub fn parse_key_domain(s: &str) -> ImgDescResult<crypto_rust_proto::KeyDomain> {
@@ -403,6 +434,235 @@ pub fn parse_key_domain(s: &str) -> ImgDescResult<crypto_rust_proto::KeyDomain> 
             "Unknown key domain '{s}'. Valid domains: prod, dev, test, bios_prod, bios_dev, rotr, authz_cmd"
         ))),
     }
+}
+
+/// Formats an 8-byte fixed identifier (`image_vendor`, `image_family`, `REGN.name`) losslessly,
+/// returning `(formatted_string, required_non_ascii)`.
+pub fn format_fixed_name_lossless(bytes: &[u8; 8]) -> (String, bool) {
+    if let Ok(ascii) = extract_ascii_name(bytes)
+        && !ascii.starts_with("hex:")
+    {
+        return (ascii.to_string(), false);
+    }
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if len > 0
+        && bytes[len..].iter().all(|&b| b == 0)
+        && let Ok(utf8) = core::str::from_utf8(&bytes[..len])
+        && !utf8.starts_with("hex:")
+    {
+        return (utf8.to_string(), true);
+    }
+    (format!("hex:{}", to_hex(bytes)), true)
+}
+
+type ImgdAndSigcs<'a> = (
+    TlvItem<'a, proto::imgdesc::ImageDescriptor>,
+    Vec<TlvItem<'a, proto::crypto::SignatureContainer>>,
+);
+
+fn extract_imgd_and_sigcs(aligned_bytes: &[u8]) -> ImgDescResult<ImgdAndSigcs<'_>> {
+    let first = parse_single_root(aligned_bytes).map_err(ImgDescError::Validation)?;
+    let permissive = ValidationOptions::permissive();
+    if let Some(imgc) = first.cast::<proto::imgdesc::ImageDescriptorContainer>() {
+        stream_validate_standalone_imgc(aligned_bytes, &permissive)
+            .map_err(ImgDescError::Validation)?;
+        let imgd = imgc.descriptor().ok_or_else(|| {
+            ImgDescError::Tlv("IMGC is missing ImageDescriptor (IMGD)".to_string())
+        })?;
+        Ok((imgd, imgc.signature().collect()))
+    } else if let Some(imgd) = first.cast::<proto::imgdesc::ImageDescriptor>() {
+        validate_imgd_structure_with_options(&imgd, &permissive, None)
+            .map_err(ImgDescError::Validation)?;
+        Ok((imgd, Vec::new()))
+    } else {
+        Err(ImgDescError::Tlv(
+            "Expected 'IMGC' or 'IMGD' root container".to_string(),
+        ))
+    }
+}
+
+struct ExportedRegions {
+    regions: Vec<RegionConfig>,
+    descriptor_alignment: Option<NumberOrHex>,
+    region_alignment: Option<NumberOrHex>,
+    write_protect_alignment: Option<NumberOrHex>,
+    non_ascii_names: bool,
+}
+
+fn export_regions_and_alignments(
+    imgd_item: &TlvItem<'_, proto::imgdesc::ImageDescriptor>,
+) -> ExportedRegions {
+    let ident_bytes = &imgd_item.data.identifier;
+    let descriptor_alignment = if ident_bytes == IMG_DESCRIPTOR_MAGIC
+        && !imgd_item
+            .data
+            .descriptor_offset
+            .is_multiple_of(DEFAULT_LOCKDOWN_ALIGNMENT)
+    {
+        if imgd_item
+            .data
+            .descriptor_offset
+            .is_multiple_of(REGION_ALIGNMENT)
+        {
+            Some(NumberOrHex(REGION_ALIGNMENT))
+        } else {
+            Some(NumberOrHex(4))
+        }
+    } else {
+        None
+    };
+
+    let mut min_region_align = REGION_ALIGNMENT;
+    let mut min_wp_align = DEFAULT_LOCKDOWN_ALIGNMENT;
+    let mut non_ascii_names = false;
+    let mut regions = Vec::new();
+    for reg in imgd_item.region() {
+        let (name, reg_non_ascii) = format_fixed_name_lossless(&reg.data.name);
+        non_ascii_names |= reg_non_ascii;
+        if !reg.data.offset.is_multiple_of(REGION_ALIGNMENT)
+            || !reg.data.size.is_multiple_of(REGION_ALIGNMENT)
+        {
+            min_region_align = 4;
+        }
+        let f = reg.data.flags;
+        if f.write_protect()
+            && (!reg.data.offset.is_multiple_of(DEFAULT_LOCKDOWN_ALIGNMENT)
+                || !reg.data.size.is_multiple_of(DEFAULT_LOCKDOWN_ALIGNMENT))
+        {
+            if reg.data.offset.is_multiple_of(REGION_ALIGNMENT)
+                && reg.data.size.is_multiple_of(REGION_ALIGNMENT)
+            {
+                min_wp_align = min_wp_align.min(REGION_ALIGNMENT);
+            } else {
+                min_wp_align = 4;
+            }
+        }
+        regions.push(RegionConfig {
+            name,
+            offset: NumberOrHex(reg.data.offset),
+            size: NumberOrHex(reg.data.size),
+            measurement_group: reg.data.measurement_group,
+            version: reg.data.version,
+            flags: RegionFlagsConfig {
+                measure: f.measure(),
+                measure_deferred: f.measure_deferred(),
+                write_protect: f.write_protect(),
+                persistent: f.persistent(),
+                mailbox: f.mailbox(),
+                rot_private: f.rot_private(),
+                subregion: f.subregion(),
+            },
+            file: None,
+        });
+    }
+
+    ExportedRegions {
+        regions,
+        descriptor_alignment,
+        region_alignment: (min_region_align != REGION_ALIGNMENT)
+            .then_some(NumberOrHex(min_region_align)),
+        write_protect_alignment: (min_wp_align != DEFAULT_LOCKDOWN_ALIGNMENT)
+            .then_some(NumberOrHex(min_wp_align)),
+        non_ascii_names,
+    }
+}
+
+fn export_measurements(
+    imgd_item: &TlvItem<'_, proto::imgdesc::ImageDescriptor>,
+) -> ImgDescResult<Vec<MeasurementConfig>> {
+    let mut measurements = Vec::new();
+    for meas in imgd_item.measurement() {
+        let (alg_str, digest_hex) = match meas
+            .digest()
+            .ok_or_else(|| ImgDescError::Tlv("MEAS is missing digest child".to_string()))?
+        {
+            MeasurementDigest::Sha2256(d) => ("SHA2_256", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha2384(d) => ("SHA2_384", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha2512(d) => ("SHA2_512", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha3256(d) => ("SHA3_256", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha3384(d) => ("SHA3_384", to_hex(d.data.data.as_bytes())),
+            MeasurementDigest::Sha3512(d) => ("SHA3_512", to_hex(d.data.data.as_bytes())),
+        };
+        measurements.push(MeasurementConfig {
+            measurement_group: meas.data.measurement_group,
+            algorithm: alg_str.to_string(),
+            digest: Some(digest_hex),
+        });
+    }
+    Ok(measurements)
+}
+
+/// Decodes a binary `IMGC` or `IMGD` TLV buffer into a lossless [`ImgDescConfig`] structure
+/// suitable for JSON serialization (`tlvtool inspect --format json`) and key-free round-trip
+/// reconstruction (`tlvtool imgdesc build`).
+pub fn export_imgdesc_json_config(bytes: &[u8]) -> ImgDescResult<ImgDescConfig> {
+    with_aligned_tlv_bytes(bytes, |aligned| {
+        let (imgd_item, _sigc_items) = extract_imgd_and_sigcs(aligned)?;
+
+        let ident_bytes = &imgd_item.data.identifier;
+        let ident_len = ident_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(ident_bytes.len());
+        let identifier = core::str::from_utf8(&ident_bytes[..ident_len])
+            .map_err(|e| ImgDescError::Tlv(format!("Invalid UTF-8 in IMGD.identifier: {e}")))?
+            .to_string();
+
+        let vers = imgd_item.version().ok_or_else(|| {
+            ImgDescError::Tlv("IMGD is missing PayloadVersion (VERS)".to_string())
+        })?;
+        let (image_vendor, vendor_non_ascii) =
+            format_fixed_name_lossless(&vers.data.image_vendor.name);
+        let (image_family, family_non_ascii) =
+            format_fixed_name_lossless(&vers.data.image_family.name);
+        let image_domain = format_image_domain(vers.data.image_domain)?;
+        let image_timestamp = (u64::from(vers.data.image_timestamp.hi) << 32)
+            | u64::from(vers.data.image_timestamp.lo);
+        let image_version = match vers.image_version() {
+            Some(iver) => Some(
+                core::str::from_utf8(iver.version())
+                    .map_err(|e| ImgDescError::Tlv(format!("Invalid UTF-8 in IVER: {e}")))?
+                    .to_string(),
+            ),
+            None => None,
+        };
+
+        let exported_regions = export_regions_and_alignments(&imgd_item);
+        let allow_non_ascii_names =
+            vendor_non_ascii || family_non_ascii || exported_regions.non_ascii_names;
+        let measurements = export_measurements(&imgd_item)?;
+
+        let target_watchdog = imgd_item.target_watchdog().map(|tw| TargetWatchdogConfig {
+            initial_delay_seconds: tw.data.initial_delay_seconds,
+            watchdog_timeout_seconds: tw.data.watchdog_timeout_seconds,
+            hold_in_reset_microseconds: tw.data.hold_in_reset_microseconds,
+            disarm_after_seconds: tw.data.disarm_after_seconds,
+        });
+
+        Ok(ImgDescConfig {
+            identifier,
+            descriptor_offset: NumberOrHex(imgd_item.data.descriptor_offset),
+            flash_size: None,
+            descriptor_alignment: exported_regions.descriptor_alignment,
+            region_alignment: exported_regions.region_alignment,
+            write_protect_alignment: exported_regions.write_protect_alignment,
+            max_imgd_size: None,
+            allow_non_ascii_names,
+            version: PayloadVersionConfig {
+                security_version: vers.data.security_version,
+                image_vendor,
+                image_family,
+                image_domain,
+                image_timestamp,
+                image_version,
+            },
+            regions: exported_regions.regions,
+            measurements,
+            public_keys: Vec::new(),
+            target_watchdog,
+            signatures: Vec::new(),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -518,5 +778,53 @@ mod tests {
         let parsed_sig: SignatureDataConfig = serde_json::from_str(valid_sig).unwrap();
         assert_eq!(parsed_sig.r_le.as_deref(), Some("33"));
         assert_eq!(parsed_sig.s_le.as_deref(), Some("44"));
+    }
+
+    #[test]
+    fn test_export_imgd_json_config_with_twch_and_unaligned_input() {
+        let mut buf = alloc::vec![0u32; 1024];
+        let (imgd_data, mut imgd) =
+            openprot_tlv::TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut buf).unwrap();
+        imgd_data.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd_data.descriptor_offset = 0x0001_0000;
+        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
+        vers.security_version = 4;
+        vers.image_vendor.name = *b"GOOGLE\0\0";
+        vers.image_family.name = *b"TESTFAM\0";
+        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
+        vers.image_timestamp.lo = 1_760_000_000;
+        vers.image_timestamp.hi = 0;
+
+        let reg = imgd.add::<proto::imgdesc::Region>().unwrap();
+        reg.name = *b"IMGDESC\0";
+        reg.offset = 0x0001_0000;
+        reg.size = 0x0001_0000;
+        reg.measurement_group = 0;
+        reg.version = 1;
+        reg.flags = proto::imgdesc::RegionFlags::new().with_write_protect(true);
+
+        let twch = imgd.add::<proto::imgdesc::TargetWatchdog>().unwrap();
+        twch.initial_delay_seconds = 15;
+        twch.watchdog_timeout_seconds = 45;
+        twch.hold_in_reset_microseconds = 2500;
+        twch.disarm_after_seconds = 0;
+        let imgd_bytes = imgd.finish().into_bytes(&buf).unwrap().to_vec();
+
+        // Feed a 1-byte-unaligned slice (&unaligned[1..]) to exercise with_aligned_tlv_bytes.
+        let mut unaligned = alloc::vec![0xA5u8];
+        unaligned.extend_from_slice(&imgd_bytes);
+        let exported = export_imgdesc_json_config(&unaligned[1..]).unwrap();
+        assert_eq!(exported.version.image_vendor, "GOOGLE");
+        assert_eq!(exported.version.image_family, "TESTFAM");
+        assert_eq!(exported.version.image_domain, "PROD");
+        assert_eq!(
+            exported.target_watchdog,
+            Some(TargetWatchdogConfig {
+                initial_delay_seconds: 15,
+                watchdog_timeout_seconds: 45,
+                hold_in_reset_microseconds: 2500,
+                disarm_after_seconds: 0,
+            })
+        );
     }
 }
