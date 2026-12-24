@@ -16,7 +16,16 @@
 
 pub(crate) mod config;
 
+pub use config::ImgDescConfig;
+pub use config::MeasurementConfig;
 pub use config::NumberOrHex;
+pub use config::PayloadVersionConfig;
+pub use config::PublicKeyConfig;
+pub use config::RegionConfig;
+pub use config::RegionFlagsConfig;
+pub use config::SignatureContainerConfig;
+pub use config::SignatureDataConfig;
+pub use config::TargetWatchdogConfig;
 pub use config::parse_image_domain;
 pub use config::parse_key_domain;
 
