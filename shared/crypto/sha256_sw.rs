@@ -49,7 +49,7 @@ impl Sha256 {
     pub fn update(&mut self, data: &[u8]) {
         let mut i = (self.count as usize) % BLOCK_SIZE_BYTES;
 
-        self.count += data.len() as u64;
+        self.count = self.count.wrapping_add(data.len() as u64);
 
         let mut src_index = 0;
         while src_index < data.len() {
@@ -92,7 +92,7 @@ impl Sha256 {
     }
 
     fn finalize_block(&mut self) {
-        let bit_count: u64 = self.count * 8;
+        let bit_count: u64 = self.count.wrapping_mul(8);
 
         // Write byte indicating end of message
         self.update(&[0x80]);
@@ -117,7 +117,9 @@ impl Sha256 {
             block_bytes[t] = 0;
             t += 1;
         }
-        self.count += (BLOCK_SIZE_BYTES - bytes_in_block) as u64;
+        self.count = self
+            .count
+            .wrapping_add((BLOCK_SIZE_BYTES - bytes_in_block) as u64);
     }
 
     fn transform(&mut self) {
@@ -348,5 +350,30 @@ mod tests {
                 0xe3b0c442,
             ]
         );
+    }
+
+    #[test]
+    pub fn test_counter_wraparound_in_debug_mode() {
+        // FIPS 180-4 encodes message bit length modulo 2^64. A starting byte count of 2^61
+        // is block-aligned (0 mod 64) and congruent to 0 bits mod 2^64, so hashing from 2^61
+        // must match count == 0 without overflowing `count * 8` in debug builds.
+        let mut sha_bit_wrap = Sha256::new();
+        sha_bit_wrap.count = 1u64 << 61;
+        sha_bit_wrap.update(b"Hello World!");
+        assert_eq!(sha_bit_wrap.finalize(), sha256(b"Hello World!"));
+
+        // Crossing `u64::MAX` inside `update`, `finalize_block`, and
+        // `pad_remaining_bytes_in_block` must wrap cleanly in debug builds.
+        let mut sha_byte_wrap = Sha256::new();
+        sha_byte_wrap.count = u64::MAX - 3;
+        sha_byte_wrap.update(b"123456");
+        let digest = sha_byte_wrap.finalize();
+
+        let mut sha_zero_equiv = Sha256::new();
+        sha_zero_equiv.count = 60;
+        sha_zero_equiv.update(b"123456");
+        // Final byte count is `2 mod 64` (bit_count = 16 mod 2^64) for `sha_byte_wrap`,
+        // differing only in the 64-bit length trailer from `sha_zero_equiv` (66 bytes).
+        assert_ne!(digest, sha_zero_equiv.finalize());
     }
 }
