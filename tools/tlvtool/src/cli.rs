@@ -26,6 +26,7 @@ use crate::imgdesc::LocalSoftwareSigner;
 use crate::imgdesc::SignedImgDescBuilder;
 use crate::imgdesc::SliceRegionHasher;
 use crate::imgdesc::VerifyOptions;
+use crate::imgdesc::build_detached_sigc_proto_for_alg;
 use crate::imgdesc::builder::MAX_IMGC_SIZE_BYTES;
 use crate::imgdesc::composer::stamp_descriptor_into_image;
 use crate::imgdesc::config::NumberOrHex;
@@ -256,6 +257,7 @@ pub struct ImgDescArgs {
 pub enum ImgDescCommands {
     Prepare(ImgDescPrepareArgs),
     Sign(ImgDescSignArgs),
+    Attach(ImgDescAttachArgs),
     Verify(ImgDescVerifyArgs),
 }
 
@@ -394,6 +396,91 @@ pub struct ImgDescSignArgs {
 }
 
 #[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
+#[argh(subcommand, name = "attach")]
+/// Attach external M4P3 (P-384 + ML-DSA-44) / ML44 signatures or detached SIGC files to an unsigned IMGD (or existing IMGC).
+pub struct ImgDescAttachArgs {
+    /// path to the unsigned (or previously signed) descriptor file (.unsigned / .signed).
+    #[argh(positional)]
+    pub record: String,
+
+    /// output signed ImageDescriptorContainer (IMGC) file path (.signed).
+    #[argh(option, short = 'o')]
+    pub out: Option<String>,
+
+    /// optional signature algorithm: "m4p3" (Hybrid P-384 + ML-DSA-44) or "ml44" (Pure ML-DSA-44). Inferred from key flags when omitted.
+    #[argh(option)]
+    pub alg: Option<String>,
+
+    /// optional path to EC (P-384) public key file (SPKI/SEC1 in DER, PEM, hex, or base64, or raw 96-byte big-endian X || Y).
+    #[argh(option)]
+    pub ec_public_key: Option<String>,
+
+    /// optional path to EC (P-384) signature file (DER or raw 96-byte big-endian r || s).
+    #[argh(option)]
+    pub ec_signature: Option<String>,
+
+    /// optional path to ML-DSA-44 public key file (raw, SPKI, PEM, hex, or base64).
+    #[argh(option)]
+    pub mldsa_public_key: Option<String>,
+
+    /// optional path to ML-DSA-44 signature file (raw, PEM, hex, or base64).
+    #[argh(option)]
+    pub mldsa_signature: Option<String>,
+
+    /// optional path(s) to detached SignatureContainer (SIGC) binary files.
+    #[argh(option)]
+    pub sigc: Vec<String>,
+
+    /// optional key domain (prod, dev, test, bios_prod, bios_dev, rotr, authz_cmd). Defaults to IMGD.VERS.image_domain.
+    #[argh(option)]
+    pub key_domain: Option<String>,
+
+    /// optional flash image file to stamp the signed IMGC into.
+    #[argh(option)]
+    pub image: Option<String>,
+
+    /// optional output path for the stamped flash image.
+    #[argh(option)]
+    pub out_image: Option<String>,
+
+    /// allow modifying --image in place when --out-image is omitted.
+    #[argh(switch)]
+    pub in_place: bool,
+
+    /// overwrite non-0xFF bytes in the target descriptor region of the flash image.
+    #[argh(switch)]
+    pub overwrite_descriptor: bool,
+
+    /// skip cryptographic signature verification and key-domain checks of attached SIGC containers (IMGD structure and --image measurement checks still run).
+    #[argh(switch)]
+    pub skip_verify: bool,
+
+    /// optional primary descriptor offset alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub descriptor_alignment: Option<String>,
+
+    /// optional region offset and size alignment in bytes (default 0x1000 = 4 KiB).
+    #[argh(option)]
+    pub region_alignment: Option<String>,
+
+    /// optional write_protect region alignment in bytes (default 0x10000 = 64 KiB).
+    #[argh(option)]
+    pub write_protect_alignment: Option<String>,
+
+    /// optional maximum IMGD byte size limit (unconstrained by default; e.g. 2048 for Earl Grey).
+    #[argh(option)]
+    pub max_imgd_size: Option<String>,
+
+    /// allow non-ASCII 8-byte values in image_vendor, image_family, and region names.
+    #[argh(switch)]
+    pub allow_non_ascii_names: bool,
+
+    /// allow SubImgDescriptor identifiers in addition to primary ImageDescriptor.
+    #[argh(switch)]
+    pub allow_sub_image_descriptor: bool,
+}
+
+#[derive(FromArgs, Debug, Clone, PartialEq, Eq)]
 #[argh(subcommand, name = "verify")]
 /// Verify an ImageDescriptorContainer (IMGC) or full flash image structurally, cryptographically, and against region hashes / KRR.
 pub struct ImgDescVerifyArgs {
@@ -456,6 +543,7 @@ pub fn handle_imgdesc(args: ImgDescArgs) -> Result<String> {
     match args.command {
         ImgDescCommands::Prepare(prep_args) => handle_imgdesc_prepare(prep_args),
         ImgDescCommands::Sign(sign_args) => handle_imgdesc_sign(sign_args),
+        ImgDescCommands::Attach(attach_args) => handle_imgdesc_attach(attach_args),
         ImgDescCommands::Verify(verify_args) => handle_imgdesc_verify(verify_args),
     }
 }
@@ -867,6 +955,58 @@ pub fn handle_imgdesc_sign(args: ImgDescSignArgs) -> Result<String> {
     finalize_and_write_signed_imgdesc(&common, builder, &ctx.validation, ctx.img_bytes, detached)
 }
 
+pub fn handle_imgdesc_attach(args: ImgDescAttachArgs) -> Result<String> {
+    let common = SignedImgDescCliCommon {
+        record: &args.record,
+        out: args.out.as_deref(),
+        alg: args.alg.as_deref(),
+        key_domain: args.key_domain.as_deref(),
+        image: args.image.as_deref(),
+        out_image: args.out_image.as_deref(),
+        in_place: args.in_place,
+        overwrite_descriptor: args.overwrite_descriptor,
+        skip_verify: args.skip_verify,
+        descriptor_alignment: args.descriptor_alignment.as_deref(),
+        region_alignment: args.region_alignment.as_deref(),
+        write_protect_alignment: args.write_protect_alignment.as_deref(),
+        max_imgd_size: args.max_imgd_size.as_deref(),
+        allow_non_ascii_names: args.allow_non_ascii_names,
+        allow_sub_image_descriptor: args.allow_sub_image_descriptor,
+    };
+    let mut ctx = prepare_signed_imgdesc_context(&common)?;
+
+    let ec_pub = read_opt_file("EC P-384 public key", args.ec_public_key.as_deref())?;
+    let ec_sig = read_opt_file("EC P-384 signature", args.ec_signature.as_deref())?;
+    let mldsa_pub = read_opt_file("ML-DSA-44 public key", args.mldsa_public_key.as_deref())?;
+    let mldsa_sig = read_opt_file("ML-DSA-44 signature", args.mldsa_signature.as_deref())?;
+
+    let has_detached_parts =
+        ec_pub.is_some() || ec_sig.is_some() || mldsa_pub.is_some() || mldsa_sig.is_some();
+    if has_detached_parts || ctx.alg.is_some() {
+        ensure!(
+            has_detached_parts,
+            "--alg requires detached key and signature options (cannot be used with --sigc alone)"
+        );
+        let sigc_proto = build_detached_sigc_proto_for_alg(
+            ctx.key_domain,
+            ctx.alg,
+            ec_pub.as_deref(),
+            ec_sig.as_deref(),
+            mldsa_pub.as_deref(),
+            mldsa_sig.as_deref(),
+        )?;
+        ctx.builder = ctx.builder.add_signature_container(sigc_proto);
+    }
+
+    for sigc_path in &args.sigc {
+        let sigc_bytes = std::fs::read(sigc_path)
+            .with_context(|| format!("Failed to read detached SIGC {sigc_path}"))?;
+        ctx.builder = ctx.builder.add_raw_sigc_bytes(&sigc_bytes)?;
+    }
+
+    finalize_and_write_signed_imgdesc(&common, ctx.builder, &ctx.validation, ctx.img_bytes, None)
+}
+
 pub fn handle_imgdesc_verify(args: ImgDescVerifyArgs) -> Result<String> {
     let file_bytes =
         std::fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file))?;
@@ -1022,6 +1162,29 @@ mod tests {
                 assert_eq!(s.mldsa_private_key.as_deref(), Some("mldsa.seed"));
             }
             _ => panic!("Expected ImgDesc Sign subcommand"),
+        }
+
+        let imgdesc_attach = ImgDescArgs::from_args(
+            &["imgdesc"],
+            &[
+                "attach",
+                "imgd.unsigned",
+                "--alg",
+                "ml44",
+                "--mldsa-public-key",
+                "mldsa.pub",
+                "--mldsa-signature",
+                "mldsa.sig",
+            ],
+        )
+        .expect("Failed to parse 'imgdesc attach'");
+        match imgdesc_attach.command {
+            ImgDescCommands::Attach(a) => {
+                assert_eq!(a.alg.as_deref(), Some("ml44"));
+                assert_eq!(a.mldsa_public_key.as_deref(), Some("mldsa.pub"));
+                assert_eq!(a.mldsa_signature.as_deref(), Some("mldsa.sig"));
+            }
+            _ => panic!("Expected ImgDesc Attach subcommand"),
         }
     }
 
