@@ -23,6 +23,7 @@
 use crate::MAX_FIRMWARE_IMGD_SIZE_BYTES;
 use crate::StructureValidator;
 use crate::ValidationError;
+use crate::pkey_material_bytes;
 use crate::validator::MAX_UNKNOWN_CHILDREN;
 use crate::validator::check_header_no_padding;
 use crate::validator::expected_pkey_leaf_word_len;
@@ -34,12 +35,15 @@ use crate::validator::pkey_material_tag;
 use crate::validator::validate_pkey_item;
 use crypto_tlv::HybridP384MlDsa44PublicMaterial;
 use crypto_tlv::HybridP384MlDsa44Signature;
+use crypto_tlv::KeyDomain;
 use crypto_tlv::PublicKey;
 use crypto_tlv::PublicKeyExt;
+use crypto_tlv::PublicKeyKeyMaterial;
 use crypto_tlv::Signature;
 use crypto_tlv::SignatureContainer;
 use imgdesc_tlv::ImageDescriptor;
 use imgdesc_tlv::ImageDescriptorContainer;
+use openprot_sha256_sw::sha256;
 use openprot_tlv::TlvAny;
 use openprot_tlv::TlvData;
 use openprot_tlv::TlvHeader;
@@ -141,6 +145,71 @@ pub struct SigcSpan {
     pub pkey_offset: u32,
     pub sigc_words: u16,
     pub pkey_words: u16,
+}
+
+/// Compact authorization record linking a `SIGC` index to its matched `KROT` `KFIP` index
+/// (or `u16::MAX` when authorized solely via `KROT.IDDG`) and the `SHA-256` digest of its
+/// validated `PKEY` TLV container bytes to prevent external-bus TOCTOU substitution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuthorizedSigc {
+    pub sigc_idx: u8,
+    pub key_index: u16,
+    pub pkey_sha256: [u8; 32],
+}
+
+/// Cryptographic key algorithm family for a verified `PublicKey` (`PKEY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VerifiedKeyType {
+    MlDsa44 = 1,
+    HybridP384MlDsa44 = 2,
+}
+
+/// Compact in-RAM summary of the winning `PKEY` captured during Pass 3 signature verification
+/// so callers can cache authorization metadata without a fourth external flash read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedKeySummary {
+    pub key_domain: KeyDomain,
+    pub key_type: VerifiedKeyType,
+    pub sha256_fingerprint: [u8; 32],
+}
+
+/// Extracts a [`VerifiedKeySummary`] from a structurally validated `PublicKey` (`PKEY`).
+pub fn summarize_pkey(pkey: &TlvItem<'_, PublicKey>) -> Option<VerifiedKeySummary> {
+    let km = pkey.key_material()?;
+    let key_type = match km {
+        PublicKeyKeyMaterial::Mldsa(_) => VerifiedKeyType::MlDsa44,
+        PublicKeyKeyMaterial::HybridP384Mldsa(_) => VerifiedKeyType::HybridP384MlDsa44,
+        _ => return None,
+    };
+    Some(VerifiedKeySummary {
+        key_domain: pkey.data.key_domain,
+        key_type,
+        sha256_fingerprint: sha256(pkey_material_bytes(&km)),
+    })
+}
+
+/// Result metadata produced by streaming `SIGC` and `KROT` verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedSigcInfo {
+    /// Zero-based index of the verified `SIGC` within the container.
+    pub sigc_idx: usize,
+    /// Zero-based `KROT` `KFIP` index, or `u16::MAX` for `IDDG`-only or self-consistent mode.
+    pub key_index: u16,
+    /// `SHA-256(IMGD)` digest over the complete `IMGD` TLV container bytes.
+    pub imgd_digest: [u8; 32],
+    /// `SHA-256(PKEY)` digest over the complete verified `PKEY` TLV container bytes.
+    pub pkey_sha256: [u8; 32],
+    /// Optional `KROT` `LegacyImageFamily` (`LGIF`) value when present.
+    pub legacy_image_family: Option<u32>,
+    /// In-RAM summary of the verified `PKEY` captured during Pass 3 before `work_buf` is reused.
+    ///
+    /// Set to `None` when authorization succeeded solely via a `KROT.IDDG` allowlist digest
+    /// (`key_index == u16::MAX` in `KROT` mode) so callers never cache an unauthenticated key.
+    pub verified_key: Option<VerifiedKeySummary>,
+    /// Number of `MEAS` groups verified by `verify_descriptor_streaming` (`0` when measurement
+    /// verification is not requested).
+    pub verified_measurement_groups: usize,
 }
 
 fn read_header_at<S: DescriptorSource + ?Sized>(
@@ -1004,5 +1073,41 @@ mod streaming_prefix_tests {
             .err(),
             Some(ValidationError::MalformedTlvStream)
         );
+    }
+
+    #[test]
+    fn test_summarize_pkey_supported_and_unsupported_variants() {
+        let mut ml_buf = [0u32; 400];
+        let (pk, mut b) = TlvBuilder::new::<PublicKey>(&mut ml_buf).unwrap();
+        pk.key_domain = KeyDomain::PAYLOAD_PROD;
+        let mat = b.add::<crypto_tlv::MlDsa44PublicMaterial>().unwrap();
+        mat.mldsa = [0x5Au8; 1312];
+        let expected_ml = sha256(mat.as_bytes());
+        let ml_bytes = b.finish().into_bytes(&ml_buf).unwrap();
+        let ml_item = TlvData::overlay_bytes(ml_bytes)
+            .unwrap()
+            .iter::<PublicKey>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            summarize_pkey(&ml_item),
+            Some(VerifiedKeySummary {
+                key_domain: KeyDomain::PAYLOAD_PROD,
+                key_type: VerifiedKeyType::MlDsa44,
+                sha256_fingerprint: expected_ml,
+            })
+        );
+
+        let mut p384_buf = [0u32; 64];
+        let (pk384, mut b384) = TlvBuilder::new::<PublicKey>(&mut p384_buf).unwrap();
+        pk384.key_domain = KeyDomain::PAYLOAD_PROD;
+        let _ = b384.add::<crypto_tlv::P384PublicMaterial>().unwrap();
+        let p384_bytes = b384.finish().into_bytes(&p384_buf).unwrap();
+        let p384_item = TlvData::overlay_bytes(p384_bytes)
+            .unwrap()
+            .iter::<PublicKey>()
+            .next()
+            .unwrap();
+        assert_eq!(summarize_pkey(&p384_item), None);
     }
 }

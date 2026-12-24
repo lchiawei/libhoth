@@ -36,6 +36,7 @@ use openprot_sha256_sw::sha256;
 use openprot_tlv::TlvItem;
 use zerocopy::IntoBytes;
 
+pub use streaming::AuthorizedSigc;
 pub use streaming::DescriptorSource;
 pub use streaming::MAX_FIRMWARE_IMGD_WORDS;
 pub use streaming::MAX_STREAMED_SIGCS;
@@ -45,10 +46,14 @@ pub use streaming::SIGC_WORK_WORDS;
 pub use streaming::SigcSpan;
 pub use streaming::SliceSource;
 pub use streaming::VALIDATION_SCRATCH_WORDS;
+pub use streaming::VerifiedKeySummary;
+pub use streaming::VerifiedKeyType;
+pub use streaming::VerifiedSigcInfo;
 pub use streaming::peek_streamed_imgd_words;
 pub use streaming::read_pkey_from_span;
 pub use streaming::stream_and_validate_imgc;
 pub use streaming::stream_and_validate_imgd_prefix;
+pub use streaming::summarize_pkey;
 
 pub use validator::MAX_UNKNOWN_CHILDREN;
 pub use validator::cast_exact_leaf;
