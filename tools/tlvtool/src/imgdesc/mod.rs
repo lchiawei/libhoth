@@ -23,6 +23,8 @@ pub use builder::ImgDescSignAlg;
 pub use builder::LocalSoftwareSigner;
 pub use builder::SignerError;
 pub use builder::UnsignedImgDesc;
+pub use builder::build_detached_sigc_proto;
+pub use builder::build_detached_sigc_proto_for_alg;
 pub use builder::build_public_key_proto;
 pub use builder::build_sigc_proto;
 pub use builder::build_signature_proto;

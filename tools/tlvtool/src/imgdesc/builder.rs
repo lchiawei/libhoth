@@ -27,7 +27,11 @@ use crate::crypto::le_bytes;
 use crate::crypto::mldsa44_sign_imgd;
 use crate::crypto::p384_sign;
 use crate::crypto::parse_mldsa44_private_seed;
+use crate::crypto::parse_mldsa44_public_key;
+use crate::crypto::parse_mldsa44_signature;
 use crate::crypto::parse_p384_private_key;
+use crate::crypto::parse_validated_p384_public_key;
+use crate::crypto::parse_validated_p384_signature;
 use crate::crypto::sha256;
 use crate::crypto::sha384;
 use crate::imgdesc::ImgDescError;
@@ -676,6 +680,139 @@ impl DescriptorSigner for LocalSoftwareSigner {
     }
 }
 
+/// Builds a `SignatureContainer` (`SIGC`) proto from detached public key(s) and signature(s):
+/// - Both `(ec_pub, ec_sig)` (P-384) and `(mldsa_pub, mldsa_sig)` -> `M4P3` (`HybridP384MlDsa44`)
+/// - Only `(mldsa_pub, mldsa_sig)` -> `ML44` (`MlDsa44`)
+///
+/// Standalone EC P-384 attachment is rejected.
+pub fn build_detached_sigc_proto(
+    key_domain: crypto_rust_proto::KeyDomain,
+    ec_pub_bytes: Option<&[u8]>,
+    ec_sig_bytes: Option<&[u8]>,
+    mldsa_pub_bytes: Option<&[u8]>,
+    mldsa_sig_bytes: Option<&[u8]>,
+) -> ImgDescResult<crypto_rust_proto::SignatureContainer> {
+    if ec_pub_bytes.is_some() != ec_sig_bytes.is_some() {
+        return Err(ImgDescError::InvalidConfig(
+            "EC P-384 public key and EC P-384 signature must be provided together".to_string(),
+        ));
+    }
+    if mldsa_pub_bytes.is_some() != mldsa_sig_bytes.is_some() {
+        return Err(ImgDescError::InvalidConfig(
+            "ML-DSA-44 public key and ML-DSA-44 signature must be provided together".to_string(),
+        ));
+    }
+    if ec_pub_bytes.is_none() && mldsa_pub_bytes.is_none() {
+        return Err(ImgDescError::InvalidConfig(
+            "An ML-DSA-44 key+signature pair (ml44) or both EC P-384 and ML-DSA-44 pairs (m4p3) must be provided".to_string(),
+        ));
+    }
+
+    match (ec_pub_bytes, ec_sig_bytes, mldsa_pub_bytes, mldsa_sig_bytes) {
+        (None, None, Some(mldsa_pk), Some(mldsa_sig)) => {
+            let pk = parse_mldsa44_public_key(mldsa_pk).map_err(|e| {
+                ImgDescError::InvalidConfig(format!("Invalid ML-DSA-44 public key: {e:#}"))
+            })?;
+            let sig = parse_mldsa44_signature(mldsa_sig).map_err(|e| {
+                ImgDescError::InvalidConfig(format!("Invalid ML-DSA-44 signature: {e:#}"))
+            })?;
+            Ok(protobuf::proto!(crypto_rust_proto::SignatureContainer {
+                public_key: crypto_rust_proto::PublicKey {
+                    key_domain: key_domain,
+                    mldsa: crypto_rust_proto::MlDsa44PublicMaterial { mldsa: pk.to_vec() }
+                },
+                signature: crypto_rust_proto::Signature {
+                    mldsa: crypto_rust_proto::MlDsa44Signature {
+                        mldsa: sig.to_vec(),
+                    }
+                }
+            }))
+        }
+        (Some(ec_pk), Some(ec_sig), Some(mldsa_pk), Some(mldsa_sig)) => {
+            let (x_be, y_be) = parse_validated_p384_public_key(ec_pk).map_err(|e| {
+                ImgDescError::InvalidConfig(format!("Invalid EC P-384 public key: {e:#}"))
+            })?;
+            let (r_be, s_be) = parse_validated_p384_signature(ec_sig).map_err(|e| {
+                ImgDescError::InvalidConfig(format!("Invalid EC P-384 signature: {e:#}"))
+            })?;
+            let (x, y) = (le_bytes(&x_be), le_bytes(&y_be));
+            let (r, s) = (le_bytes(&r_be), le_bytes(&s_be));
+            let pk = parse_mldsa44_public_key(mldsa_pk).map_err(|e| {
+                ImgDescError::InvalidConfig(format!("Invalid ML-DSA-44 public key: {e:#}"))
+            })?;
+            let sig = parse_mldsa44_signature(mldsa_sig).map_err(|e| {
+                ImgDescError::InvalidConfig(format!("Invalid ML-DSA-44 signature: {e:#}"))
+            })?;
+            Ok(protobuf::proto!(crypto_rust_proto::SignatureContainer {
+                public_key: crypto_rust_proto::PublicKey {
+                    key_domain: key_domain,
+                    hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44PublicMaterial {
+                        x: x.to_vec(),
+                        y: y.to_vec(),
+                        mldsa: pk.to_vec(),
+                    }
+                },
+                signature: crypto_rust_proto::Signature {
+                    hybrid_p384_mldsa: crypto_rust_proto::HybridP384MlDsa44Signature {
+                        r: r.to_vec(),
+                        s: s.to_vec(),
+                        mldsa: sig.to_vec(),
+                    }
+                }
+            }))
+        }
+        (Some(_), Some(_), None, None) => Err(ImgDescError::InvalidConfig(
+            "Standalone EC P-384 attachment is not supported for imgdesc; provide both EC P-384 and ML-DSA-44 keys/signatures for m4p3, or only ML-DSA-44 for ml44".to_string(),
+        )),
+        _ => Err(ImgDescError::InvalidConfig(
+            "Invalid combination of detached key and signature arguments".to_string(),
+        )),
+    }
+}
+
+/// Like [`build_detached_sigc_proto`], enforcing that supplied files match an explicit `alg`.
+pub fn build_detached_sigc_proto_for_alg(
+    key_domain: crypto_rust_proto::KeyDomain,
+    alg: Option<ImgDescSignAlg>,
+    ec_pub_bytes: Option<&[u8]>,
+    ec_sig_bytes: Option<&[u8]>,
+    mldsa_pub_bytes: Option<&[u8]>,
+    mldsa_sig_bytes: Option<&[u8]>,
+) -> ImgDescResult<crypto_rust_proto::SignatureContainer> {
+    if let Some(expected) = alg {
+        match expected {
+            ImgDescSignAlg::M4P3
+                if ec_pub_bytes.is_none()
+                    || ec_sig_bytes.is_none()
+                    || mldsa_pub_bytes.is_none()
+                    || mldsa_sig_bytes.is_none() =>
+            {
+                return Err(ImgDescError::InvalidConfig(
+                    "--alg m4p3 requires --ec-public-key, --ec-signature, --mldsa-public-key, and --mldsa-signature".to_string(),
+                ));
+            }
+            ImgDescSignAlg::ML44
+                if ec_pub_bytes.is_some()
+                    || ec_sig_bytes.is_some()
+                    || mldsa_pub_bytes.is_none()
+                    || mldsa_sig_bytes.is_none() =>
+            {
+                return Err(ImgDescError::InvalidConfig(
+                    "--alg ml44 requires --mldsa-public-key and --mldsa-signature and forbids EC key/signature options".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    build_detached_sigc_proto(
+        key_domain,
+        ec_pub_bytes,
+        ec_sig_bytes,
+        mldsa_pub_bytes,
+        mldsa_sig_bytes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,5 +1072,56 @@ mod tests {
             let sigc = parse_and_validate_sigc(&out[..written]).unwrap();
             verify_imgd_sigc_with_crypto(&HostCrypto, &imgd_item, &sigc).unwrap();
         }
+
+        // Detached M4P3 (raw 96B big-endian P-384 + ML-DSA-44) & policy checks:
+        let ((r_le, s_le), (x_le, y_le)) = p384_sign(&ec_priv, unsigned.imgd_sha384()).unwrap();
+        let (mldsa_pk, mldsa_sig) = mldsa44_sign_imgd(&mldsa_seed, unsigned.as_bytes()).unwrap();
+        let mut ec_pub_be = Vec::with_capacity(96);
+        ec_pub_be.extend_from_slice(&le_bytes(&x_le));
+        ec_pub_be.extend_from_slice(&le_bytes(&y_le));
+        let mut ec_sig_be = Vec::with_capacity(96);
+        ec_sig_be.extend_from_slice(&le_bytes(&r_le));
+        ec_sig_be.extend_from_slice(&le_bytes(&s_le));
+
+        // Standalone EC P-384 attachment must fail:
+        assert!(
+            build_detached_sigc_proto(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Some(&ec_pub_be),
+                Some(&ec_sig_be),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        // Mismatched --alg ml44 with EC inputs must fail:
+        assert!(
+            build_detached_sigc_proto_for_alg(
+                crypto_rust_proto::KeyDomain::PayloadProd,
+                Some(ImgDescSignAlg::ML44),
+                Some(&ec_pub_be),
+                Some(&ec_sig_be),
+                Some(&mldsa_pk),
+                Some(&mldsa_sig),
+            )
+            .is_err()
+        );
+
+        let detached_m4p3 = build_detached_sigc_proto_for_alg(
+            crypto_rust_proto::KeyDomain::PayloadProd,
+            Some(ImgDescSignAlg::M4P3),
+            Some(&ec_pub_be),
+            Some(&ec_sig_be),
+            Some(&mldsa_pk),
+            Some(&mldsa_sig),
+        )
+        .unwrap();
+        let sigc_words = openprot_tlv_proto_conv::message_to_tlv(
+            imgdesc_descriptor::descriptor_set(),
+            &detached_m4p3,
+        )
+        .unwrap();
+        let sigc_item = parse_and_validate_sigc(sigc_words.as_bytes()).unwrap();
+        verify_imgd_sigc_with_crypto(&HostCrypto, &imgd_item, &sigc_item).unwrap();
     }
 }
