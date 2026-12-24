@@ -16,12 +16,39 @@
 //! `ImageDescriptorContainer` (`IMGC`) and `ImageDescriptor` (`IMGD`).
 
 use crate::ValidationError;
+use crypto_tlv::HybridP256MlDsa44PublicMaterial;
+use crypto_tlv::HybridP256MlDsa44Signature;
+use crypto_tlv::HybridP256SlhDsaPublicMaterial;
+use crypto_tlv::HybridP256SlhDsaSignature;
+use crypto_tlv::HybridP384MlDsa44PublicMaterial;
+use crypto_tlv::HybridP384MlDsa44Signature;
+use crypto_tlv::HybridP384SlhDsaPublicMaterial;
+use crypto_tlv::HybridP384SlhDsaSignature;
+use crypto_tlv::MlDsa44PublicMaterial;
+use crypto_tlv::MlDsa44Signature;
+use crypto_tlv::P256PublicMaterial;
+use crypto_tlv::P256Signature;
+use crypto_tlv::P384PublicMaterial;
+use crypto_tlv::P384Signature;
+use crypto_tlv::PublicKey;
+use crypto_tlv::PublicKeyExt;
+use crypto_tlv::PublicKeyKeyMaterial;
+use crypto_tlv::Rsa2048PublicMaterial;
+use crypto_tlv::Rsa3072PublicMaterial;
+use crypto_tlv::Rsa4096PublicMaterial;
 use crypto_tlv::Sha2_256Digest;
 use crypto_tlv::Sha2_384Digest;
 use crypto_tlv::Sha2_512Digest;
 use crypto_tlv::Sha3_256Digest;
 use crypto_tlv::Sha3_384Digest;
 use crypto_tlv::Sha3_512Digest;
+use crypto_tlv::Signature;
+use crypto_tlv::SignatureContainer;
+use crypto_tlv::SignatureContainerExt;
+use crypto_tlv::SignatureExt;
+use crypto_tlv::SignatureSignature;
+use crypto_tlv::SlhDsaPublicMaterial;
+use crypto_tlv::SlhDsaSignature;
 use imgdesc_tlv::ImageDomain;
 use imgdesc_tlv::ImageVersion;
 use imgdesc_tlv::ImageVersionExt;
@@ -208,6 +235,17 @@ fn validate_oneof_children(
     Ok((known_count, total_count))
 }
 
+fn validate_oneof_nonempty(
+    extra: &[u32],
+    check_known: impl FnMut(&TlvItem<'_, TlvAny>) -> Result<bool, ValidationError>,
+) -> Result<(), ValidationError> {
+    let (_, total_count) = validate_oneof_children(extra, check_known)?;
+    if total_count == 0 {
+        return Err(ValidationError::MalformedTlvStream);
+    }
+    Ok(())
+}
+
 fn check_exact_leaf_word_len(
     item: &TlvItem<'_, TlvAny>,
     expected_words: usize,
@@ -292,4 +330,193 @@ pub fn validate_meas_item(meas: &TlvItem<'_, Measurement>) -> Result<(), Validat
         });
     }
     Ok(())
+}
+
+pub(crate) fn expected_pkey_leaf_word_len(tag: u32) -> Option<usize> {
+    match tag {
+        P256PublicMaterial::TAG => Some(word_size_of::<P256PublicMaterial>()),
+        SlhDsaPublicMaterial::TAG => Some(word_size_of::<SlhDsaPublicMaterial>()),
+        MlDsa44PublicMaterial::TAG => Some(word_size_of::<MlDsa44PublicMaterial>()),
+        HybridP256SlhDsaPublicMaterial::TAG => {
+            Some(word_size_of::<HybridP256SlhDsaPublicMaterial>())
+        }
+        HybridP256MlDsa44PublicMaterial::TAG => {
+            Some(word_size_of::<HybridP256MlDsa44PublicMaterial>())
+        }
+        P384PublicMaterial::TAG => Some(word_size_of::<P384PublicMaterial>()),
+        HybridP384SlhDsaPublicMaterial::TAG => {
+            Some(word_size_of::<HybridP384SlhDsaPublicMaterial>())
+        }
+        HybridP384MlDsa44PublicMaterial::TAG => {
+            Some(word_size_of::<HybridP384MlDsa44PublicMaterial>())
+        }
+        Rsa2048PublicMaterial::TAG => Some(word_size_of::<Rsa2048PublicMaterial>()),
+        Rsa3072PublicMaterial::TAG => Some(word_size_of::<Rsa3072PublicMaterial>()),
+        Rsa4096PublicMaterial::TAG => Some(word_size_of::<Rsa4096PublicMaterial>()),
+        _ => None,
+    }
+}
+
+pub(crate) fn expected_sign_leaf_word_len(tag: u32) -> Option<usize> {
+    match tag {
+        P256Signature::TAG => Some(word_size_of::<P256Signature>()),
+        SlhDsaSignature::TAG => Some(word_size_of::<SlhDsaSignature>()),
+        MlDsa44Signature::TAG => Some(word_size_of::<MlDsa44Signature>()),
+        HybridP256SlhDsaSignature::TAG => Some(word_size_of::<HybridP256SlhDsaSignature>()),
+        HybridP256MlDsa44Signature::TAG => Some(word_size_of::<HybridP256MlDsa44Signature>()),
+        P384Signature::TAG => Some(word_size_of::<P384Signature>()),
+        HybridP384SlhDsaSignature::TAG => Some(word_size_of::<HybridP384SlhDsaSignature>()),
+        HybridP384MlDsa44Signature::TAG => Some(word_size_of::<HybridP384MlDsa44Signature>()),
+        _ => None,
+    }
+}
+
+pub(crate) fn expected_sign_tag_for_pkey_tag(tag: u32) -> Option<u32> {
+    match tag {
+        P256PublicMaterial::TAG => Some(P256Signature::TAG),
+        SlhDsaPublicMaterial::TAG => Some(SlhDsaSignature::TAG),
+        MlDsa44PublicMaterial::TAG => Some(MlDsa44Signature::TAG),
+        HybridP256SlhDsaPublicMaterial::TAG => Some(HybridP256SlhDsaSignature::TAG),
+        HybridP256MlDsa44PublicMaterial::TAG => Some(HybridP256MlDsa44Signature::TAG),
+        P384PublicMaterial::TAG => Some(P384Signature::TAG),
+        HybridP384SlhDsaPublicMaterial::TAG => Some(HybridP384SlhDsaSignature::TAG),
+        HybridP384MlDsa44PublicMaterial::TAG => Some(HybridP384MlDsa44Signature::TAG),
+        _ => None,
+    }
+}
+
+pub(crate) fn pkey_material_tag(km: &PublicKeyKeyMaterial<'_>) -> u32 {
+    match km {
+        PublicKeyKeyMaterial::P256(_) => P256PublicMaterial::TAG,
+        PublicKeyKeyMaterial::Slhdsa(_) => SlhDsaPublicMaterial::TAG,
+        PublicKeyKeyMaterial::Mldsa(_) => MlDsa44PublicMaterial::TAG,
+        PublicKeyKeyMaterial::HybridP256Slhdsa(_) => HybridP256SlhDsaPublicMaterial::TAG,
+        PublicKeyKeyMaterial::HybridP256Mldsa(_) => HybridP256MlDsa44PublicMaterial::TAG,
+        PublicKeyKeyMaterial::P384(_) => P384PublicMaterial::TAG,
+        PublicKeyKeyMaterial::HybridP384Slhdsa(_) => HybridP384SlhDsaPublicMaterial::TAG,
+        PublicKeyKeyMaterial::HybridP384Mldsa(_) => HybridP384MlDsa44PublicMaterial::TAG,
+        PublicKeyKeyMaterial::Rsa2048(_) => Rsa2048PublicMaterial::TAG,
+        PublicKeyKeyMaterial::Rsa3072(_) => Rsa3072PublicMaterial::TAG,
+        PublicKeyKeyMaterial::Rsa4096(_) => Rsa4096PublicMaterial::TAG,
+    }
+}
+
+fn signature_variant_tag(sig: &SignatureSignature<'_>) -> u32 {
+    match sig {
+        SignatureSignature::P256(_) => P256Signature::TAG,
+        SignatureSignature::Slhdsa(_) => SlhDsaSignature::TAG,
+        SignatureSignature::Mldsa(_) => MlDsa44Signature::TAG,
+        SignatureSignature::HybridP256Slhdsa(_) => HybridP256SlhDsaSignature::TAG,
+        SignatureSignature::HybridP256Mldsa(_) => HybridP256MlDsa44Signature::TAG,
+        SignatureSignature::P384(_) => P384Signature::TAG,
+        SignatureSignature::HybridP384Slhdsa(_) => HybridP384SlhDsaSignature::TAG,
+        SignatureSignature::HybridP384Mldsa(_) => HybridP384MlDsa44Signature::TAG,
+    }
+}
+
+/// Validates a `PublicKey` (`PKEY`) item and its key-material leaf, allowing at most one known
+/// arm and bounded unknown extension/future-algorithm children.
+pub fn validate_pkey_item(pkey: &TlvItem<'_, PublicKey>) -> Result<(), ValidationError> {
+    check_header_no_padding(&pkey.container.header)?;
+    validate_oneof_nonempty(pkey.extra, |child| {
+        if let Some(words) = expected_pkey_leaf_word_len(child.container.header.tag) {
+            check_exact_leaf_word_len(child, words)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+/// Validates a `Signature` (`SIGN`) item and its signature leaf, allowing at most one known
+/// arm and bounded unknown extension/future-algorithm children.
+pub fn validate_sign_item(sign: &TlvItem<'_, Signature>) -> Result<(), ValidationError> {
+    check_header_no_padding(&sign.container.header)?;
+    validate_oneof_nonempty(sign.extra, |child| {
+        if let Some(words) = expected_sign_leaf_word_len(child.container.header.tag) {
+            check_exact_leaf_word_len(child, words)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+/// Validates a single `SignatureContainer` (`SIGC`) structure (`PKEY` + `SIGN` algorithm pairing).
+pub fn validate_sigc_structure(
+    sigc: &TlvItem<'_, SignatureContainer>,
+) -> Result<(), ValidationError> {
+    check_header_no_padding(&sigc.container.header)?;
+
+    let mut pkey_count = 0usize;
+    let mut sign_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut seen_sign = false;
+
+    for_each_child_exact(sigc.extra, |child| {
+        if child.container.header.tag == PublicKey::TAG {
+            if seen_sign {
+                return Err(ValidationError::MalformedSignatureContainer);
+            }
+            pkey_count = pkey_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedSignatureContainer)?;
+            let pkey = child
+                .cast::<PublicKey>()
+                .ok_or(ValidationError::MalformedTlvStream)?;
+            validate_pkey_item(&pkey)?;
+        } else if child.container.header.tag == Signature::TAG {
+            seen_sign = true;
+            sign_count = sign_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedSignatureContainer)?;
+            let sign = child
+                .cast::<Signature>()
+                .ok_or(ValidationError::MalformedTlvStream)?;
+            validate_sign_item(&sign)?;
+        } else {
+            unknown_count = unknown_count
+                .checked_add(1)
+                .ok_or(ValidationError::MalformedSignatureContainer)?;
+            if unknown_count > MAX_UNKNOWN_CHILDREN {
+                return Err(ValidationError::MalformedSignatureContainer);
+            }
+            check_header_allow_padding(&child.container.header, &child.container.payload, false)?;
+        }
+        Ok(())
+    })?;
+
+    if pkey_count != 1 || sign_count != 1 {
+        return Err(ValidationError::MalformedSignatureContainer);
+    }
+
+    let pkey = sigc
+        .public_key()
+        .ok_or(ValidationError::MalformedSignatureContainer)?;
+    let sign = sigc
+        .signature()
+        .ok_or(ValidationError::MalformedSignatureContainer)?;
+
+    match (pkey.key_material(), sign.signature()) {
+        (Some(km), Some(sig))
+            if expected_sign_tag_for_pkey_tag(pkey_material_tag(&km))
+                == Some(signature_variant_tag(&sig)) =>
+        {
+            Ok(())
+        }
+        (None, None) => Ok(()),
+        _ => Err(ValidationError::MalformedSignatureContainer),
+    }
+}
+
+/// Parses and validates a standalone detached `SignatureContainer` (`SIGC`) buffer.
+pub fn parse_and_validate_sigc(
+    bytes: &[u8],
+) -> Result<TlvItem<'_, SignatureContainer>, ValidationError> {
+    let first = parse_single_root(bytes)?;
+    let sigc = first
+        .cast::<SignatureContainer>()
+        .ok_or(ValidationError::MalformedSignatureContainer)?;
+    validate_sigc_structure(&sigc)?;
+    Ok(sigc)
 }

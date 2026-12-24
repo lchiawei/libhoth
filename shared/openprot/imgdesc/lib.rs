@@ -27,9 +27,13 @@ pub use validator::check_header_allow_padding;
 pub use validator::check_header_no_padding;
 pub use validator::extract_ascii_name;
 pub use validator::for_each_child_exact;
+pub use validator::parse_and_validate_sigc;
 pub use validator::parse_single_root;
 pub use validator::parse_single_root_words;
 pub use validator::validate_meas_item;
+pub use validator::validate_pkey_item;
+pub use validator::validate_sigc_structure;
+pub use validator::validate_sign_item;
 pub use validator::validate_vers_item;
 pub use validator::validate_vers_item_with_options;
 
@@ -328,12 +332,22 @@ impl core::error::Error for ValidationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crypto_tlv::HybridP256MlDsa44PublicMaterial;
+    use crypto_tlv::HybridP256MlDsa44Signature;
+    use crypto_tlv::MlDsa44PublicMaterial;
+    use crypto_tlv::MlDsa44Signature;
+    use crypto_tlv::P256PublicMaterial;
+    use crypto_tlv::P256Signature;
+    use crypto_tlv::PublicKey;
     use crypto_tlv::Sha2_256Digest;
+    use crypto_tlv::Signature;
+    use crypto_tlv::SignatureContainer;
     use imgdesc_tlv::ImageDomain;
     use imgdesc_tlv::Measurement;
     use imgdesc_tlv::PayloadVersion;
     use imgdesc_tlv::Region;
     use openprot_tlv::TlvAny;
+    use openprot_tlv::TlvBuilder;
     use openprot_tlv::TlvData;
     use openprot_tlv::TlvObject;
     use zerocopy::IntoBytes;
@@ -549,6 +563,118 @@ mod tests {
         assert_eq!(
             extract_ascii_name(&[0u8; 8]),
             Err(ValidationError::InvalidAsciiString)
+        );
+    }
+
+    #[test]
+    fn test_tag_overloading_word_sizes_and_sigc_downgrade_and_order() {
+        // 1. Overloaded tags P256, ML44, M4P2 with wrong fixed word_len under PKEY:
+        for (tag, bad_words) in [
+            (P256PublicMaterial::TAG, 15u16),
+            (P256PublicMaterial::TAG, 17u16),
+            (MlDsa44PublicMaterial::TAG, 16u16),
+            (MlDsa44PublicMaterial::TAG, 605u16), // SIGN size instead of PKEY (328 words)
+            (HybridP256MlDsa44PublicMaterial::TAG, 16u16),
+            (HybridP256MlDsa44PublicMaterial::TAG, 621u16), // SIGN size instead of PKEY (344 words)
+        ] {
+            let mut buf = [0u32; 640];
+            buf[0] = PublicKey::TAG;
+            buf[1] = 1 + u32::from(bad_words) + 2;
+            buf[2] = KeyDomain::PAYLOAD_PROD.0;
+            buf[3] = tag;
+            buf[4] = u32::from(bad_words);
+            let total_words = 2 + (buf[1] as usize);
+            let item = TlvData::overlay(&buf[..total_words])
+                .iter::<PublicKey>()
+                .next()
+                .unwrap();
+            assert_eq!(
+                validate_pkey_item(&item),
+                Err(ValidationError::MalformedTlvStream)
+            );
+        }
+
+        // 2. Overloaded tags P256, ML44, M4P2 with wrong fixed word_len under SIGN:
+        for (tag, bad_words) in [
+            (P256Signature::TAG, 15u16),
+            (P256Signature::TAG, 17u16),
+            (MlDsa44Signature::TAG, 328u16), // PKEY size instead of SIGN (605 words)
+            (HybridP256MlDsa44Signature::TAG, 344u16), // PKEY size instead of SIGN (621 words)
+        ] {
+            let mut buf = [0u32; 400];
+            buf[0] = Signature::TAG;
+            buf[1] = u32::from(bad_words) + 2;
+            buf[2] = tag;
+            buf[3] = u32::from(bad_words);
+            let total_words = 2 + (buf[1] as usize);
+            let item = TlvData::overlay(&buf[..total_words])
+                .iter::<Signature>()
+                .next()
+                .unwrap();
+            assert_eq!(
+                validate_sign_item(&item),
+                Err(ValidationError::MalformedTlvStream)
+            );
+        }
+
+        // 3. SIGC downgrade mismatch: M4P2 PKEY paired with P256 SIGN:
+        let mut mismatch_buf = [0u32; 512];
+        let (_, mut sb) = TlvBuilder::new::<SignatureContainer>(&mut mismatch_buf).unwrap();
+        sb.add_in::<PublicKey, _>(|pkey, pb| {
+            pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+            let _ = pb.add::<HybridP256MlDsa44PublicMaterial>()?;
+            Ok(())
+        })
+        .unwrap();
+        sb.add_in::<Signature, _>(|_, sigb| {
+            let _ = sigb.add::<P256Signature>()?;
+            Ok(())
+        })
+        .unwrap();
+        let mismatch_bytes = sb.finish().into_bytes(&mismatch_buf).unwrap();
+        assert_eq!(
+            parse_and_validate_sigc(mismatch_bytes).err(),
+            Some(ValidationError::MalformedSignatureContainer)
+        );
+
+        // 4. SIGC mismatch: P256 PKEY paired with ML44 SIGN:
+        let mut mismatch_buf2 = [0u32; 700];
+        let (_, mut sb2) = TlvBuilder::new::<SignatureContainer>(&mut mismatch_buf2).unwrap();
+        sb2.add_in::<PublicKey, _>(|pkey, pb| {
+            pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+            let _ = pb.add::<P256PublicMaterial>()?;
+            Ok(())
+        })
+        .unwrap();
+        sb2.add_in::<Signature, _>(|_, sigb| {
+            let _ = sigb.add::<MlDsa44Signature>()?;
+            Ok(())
+        })
+        .unwrap();
+        let mismatch_bytes2 = sb2.finish().into_bytes(&mismatch_buf2).unwrap();
+        assert_eq!(
+            parse_and_validate_sigc(mismatch_bytes2).err(),
+            Some(ValidationError::MalformedSignatureContainer)
+        );
+
+        // 5. Child order violation inside SIGC: SIGN before PKEY:
+        let mut order_buf = [0u32; 128];
+        let (_, mut ob) = TlvBuilder::new::<SignatureContainer>(&mut order_buf).unwrap();
+        ob.add_in::<Signature, _>(|_, sigb| {
+            let _ = sigb.add::<P256Signature>()?;
+            Ok(())
+        })
+        .unwrap();
+        ob.add_in::<PublicKey, _>(|pkey, pb| {
+            pkey.key_domain = KeyDomain::PAYLOAD_PROD;
+            let _ = pb.add::<P256PublicMaterial>()?;
+            Ok(())
+        })
+        .unwrap();
+        let order_bytes = ob.finish().into_bytes(&order_buf).unwrap();
+        assert_eq!(
+            parse_and_validate_sigc(order_bytes).err(),
+            Some(ValidationError::MalformedSignatureContainer)
         );
     }
 }
