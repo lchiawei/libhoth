@@ -24,6 +24,9 @@ use crate::crypto::MLDSA44_MU_BYTES;
 use crate::crypto::MLDSA44_PRIVATE_SEED_BYTES;
 use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
 use crate::crypto::MLDSA44_SIGNATURE_LEN;
+use crate::crypto::P256_PUBLIC_KEY_LEN;
+use crate::crypto::P256_SCALAR_BYTES;
+use crate::crypto::P256_SIGNATURE_LEN;
 use crate::crypto::P384_PUBLIC_KEY_LEN;
 use crate::crypto::P384_SCALAR_BYTES;
 use crate::crypto::P384_SIGNATURE_LEN;
@@ -61,6 +64,9 @@ const _: () = {
     assert!(MLDSA44_PUBLIC_KEY_LEN == 1312);
     assert!(MLDSA44_SIGNATURE_LEN == 2420);
     assert!(MLDSA44_MU_BYTES == 64);
+    assert!(P256_SCALAR_BYTES == 32);
+    assert!(P256_PUBLIC_KEY_LEN == 2 * P256_SCALAR_BYTES);
+    assert!(P256_SIGNATURE_LEN == 2 * P256_SCALAR_BYTES);
     assert!(P384_SCALAR_BYTES == 48);
     assert!(P384_PUBLIC_KEY_LEN == 2 * P384_SCALAR_BYTES);
     assert!(P384_SIGNATURE_LEN == 2 * P384_SCALAR_BYTES);
@@ -220,6 +226,11 @@ unsafe extern "C" {
         msg_len: usize,
     ) -> i32;
 
+    fn tlvtool_bssl_p256_verify_p1363(
+        pub_xy_be: *const u8,
+        digest: *const u8,
+        sig_rs_be: *const u8,
+    ) -> i32;
     fn tlvtool_bssl_p384_public_from_private(priv_be: *const u8, out_pub_xy_be: *mut u8) -> i32;
     fn tlvtool_bssl_p384_sign_p1363(
         priv_be: *const u8,
@@ -227,6 +238,12 @@ unsafe extern "C" {
         out_sig_rs_be: *mut u8,
         out_pub_xy_be: *mut u8,
     ) -> i32;
+    fn tlvtool_bssl_p384_verify_p1363(
+        pub_xy_be: *const u8,
+        digest: *const u8,
+        sig_rs_be: *const u8,
+    ) -> i32;
+    fn tlvtool_bssl_p384_validate_public_key(pub_xy_be: *const u8) -> i32;
 
     fn tlvtool_bssl_hash_slices(
         alg: i32,
@@ -252,6 +269,18 @@ fn slice_ptr_len(slice: &[u8]) -> (*const u8, usize) {
 fn pair_be_to_le(buf: &[u8; P384_PUBLIC_KEY_LEN]) -> P384PairLe {
     let (a_be, b_be) = split_halves::<P384_SCALAR_BYTES, P384_PUBLIC_KEY_LEN>(buf);
     (le_bytes(&a_be), le_bytes(&b_be))
+}
+
+/// Concatenates OpenPRoT little-endian `(a_le, b_le)` into `TWO_N`-byte big-endian `A || B`.
+fn pair_le_to_be<const N: usize, const TWO_N: usize>(
+    a_le: &[u8; N],
+    b_le: &[u8; N],
+) -> [u8; TWO_N] {
+    const { assert!(TWO_N == 2 * N) };
+    let mut out = [0u8; TWO_N];
+    out[..N].copy_from_slice(&le_bytes(a_le));
+    out[N..].copy_from_slice(&le_bytes(b_le));
+    out
 }
 
 /// Derives an encoded 1312-byte ML-DSA-44 public key from a 32-byte private `seed`.
@@ -411,6 +440,56 @@ pub fn p384_sign(
     } else {
         Err(anyhow!("BoringSSL ECDSA P-384 signing failed"))
     }
+}
+
+/// Verifies an OpenPRoT little-endian ECDSA P-256 signature `(sig_r_le, sig_s_le)`
+/// over a 32-byte SHA-256 `digest_sha256` using little-endian public key coordinates
+/// `(pub_x_le, pub_y_le)`.
+pub fn p256_verify_p1363(
+    pub_x_le: &[u8; P256_SCALAR_BYTES],
+    pub_y_le: &[u8; P256_SCALAR_BYTES],
+    digest_sha256: &[u8; 32],
+    sig_r_le: &[u8; P256_SCALAR_BYTES],
+    sig_s_le: &[u8; P256_SCALAR_BYTES],
+) -> core::result::Result<bool, BsslBackendError> {
+    let pub_xy_be = pair_le_to_be::<P256_SCALAR_BYTES, P256_PUBLIC_KEY_LEN>(pub_x_le, pub_y_le);
+    let sig_rs_be = pair_le_to_be::<P256_SCALAR_BYTES, P256_SIGNATURE_LEN>(sig_r_le, sig_s_le);
+    // SAFETY: `pub_xy_be` (64B), `digest_sha256` (32B), and `sig_rs_be` (64B) are valid buffers.
+    let rc = unsafe {
+        tlvtool_bssl_p256_verify_p1363(
+            pub_xy_be.as_ptr(),
+            digest_sha256.as_ptr(),
+            sig_rs_be.as_ptr(),
+        )
+    };
+    map_verify_status(rc)
+}
+
+/// Verifies an OpenPRoT little-endian ECDSA P-384 signature `(sig_r_le, sig_s_le)`
+/// over a 48-byte SHA-384 `digest` using little-endian public key coordinates
+/// `(pub_x_le, pub_y_le)`.
+pub fn p384_verify_le(
+    pub_x_le: &[u8; P384_SCALAR_BYTES],
+    pub_y_le: &[u8; P384_SCALAR_BYTES],
+    digest: &[u8; 48],
+    sig_r_le: &[u8; P384_SCALAR_BYTES],
+    sig_s_le: &[u8; P384_SCALAR_BYTES],
+) -> core::result::Result<bool, BsslBackendError> {
+    let pub_xy_be = pair_le_to_be::<P384_SCALAR_BYTES, P384_PUBLIC_KEY_LEN>(pub_x_le, pub_y_le);
+    let sig_rs_be = pair_le_to_be::<P384_SCALAR_BYTES, P384_SIGNATURE_LEN>(sig_r_le, sig_s_le);
+    // SAFETY: `pub_xy_be` (96B), `digest` (48B), and `sig_rs_be` (96B) are valid buffers.
+    let rc = unsafe {
+        tlvtool_bssl_p384_verify_p1363(pub_xy_be.as_ptr(), digest.as_ptr(), sig_rs_be.as_ptr())
+    };
+    map_verify_status(rc)
+}
+
+pub(crate) fn p384_validate_public_key(
+    pub_xy_be: &[u8; P384_PUBLIC_KEY_LEN],
+) -> core::result::Result<bool, BsslBackendError> {
+    // SAFETY: `pub_xy_be` is a valid 96-byte buffer.
+    let rc = unsafe { tlvtool_bssl_p384_validate_public_key(pub_xy_be.as_ptr()) };
+    map_verify_status(rc)
 }
 
 /// Computes a multi-slice digest using any supported `HashAlgorithm`.

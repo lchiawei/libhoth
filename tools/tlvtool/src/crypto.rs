@@ -64,8 +64,10 @@ pub use crate::bssl::mldsa44_sign as mldsa44_sign_imgd;
 pub use crate::bssl::mldsa44_sign_mu;
 pub use crate::bssl::mldsa44_verify;
 pub use crate::bssl::mldsa44_verify_mu;
+pub use crate::bssl::p256_verify_p1363;
 pub use crate::bssl::p384_public_from_private;
 pub use crate::bssl::p384_sign;
+pub use crate::bssl::p384_verify_le;
 pub use crate::bssl::sha384;
 pub use openprot_sha256_sw::Sha256;
 pub use openprot_sha256_sw::sha256;
@@ -82,6 +84,9 @@ pub const MLDSA44_PUBLIC_KEY_LEN: usize = 1312;
 
 /// Length of an ML-DSA-44 signature, in bytes.
 pub const MLDSA44_SIGNATURE_LEN: usize = 2420;
+
+/// Length of a single P-256 scalar or coordinate (`x`, `y`, `r`, `s`, or `d`), in bytes.
+pub const P256_SCALAR_BYTES: usize = 32;
 
 /// Length of a raw P-256 public key (`x || y`), in bytes.
 pub const P256_PUBLIC_KEY_LEN: usize = 64;
@@ -568,6 +573,27 @@ pub fn parse_mldsa44_private_seed(
     Err(anyhow!(
         "Expected 32-byte raw, PEM/hex, or PKCS#8 ML-DSA-44 private seed"
     ))
+}
+
+// -----------------------------------------------------------------------------
+// NIST P-384 (ECDSA via BoringSSL IEEE P1363 & Curve/Scalar Validation)
+// -----------------------------------------------------------------------------
+
+/// Parses a P-384 public key via [`parse_p384_public_key`] and validates via
+/// BoringSSL that the decoded point lies on `secp384r1` and is not at infinity.
+pub fn parse_validated_p384_public_key(
+    data: &[u8],
+) -> Result<([u8; P384_SCALAR_BYTES], [u8; P384_SCALAR_BYTES])> {
+    let (x, y) = parse_p384_public_key(data)?;
+    let mut xy = [0u8; P384_PUBLIC_KEY_LEN];
+    xy[..P384_SCALAR_BYTES].copy_from_slice(&x);
+    xy[P384_SCALAR_BYTES..].copy_from_slice(&y);
+    ensure!(
+        crate::bssl::p384_validate_public_key(&xy)
+            .context("BoringSSL failed while validating P-384 public key")?,
+        "P-384 public key point is not on the secp384r1 curve"
+    );
+    Ok((x, y))
 }
 
 // -----------------------------------------------------------------------------
@@ -1528,6 +1554,22 @@ mod tests {
         assert_eq!(le_bytes(&gx_le).as_slice(), gx_be.as_slice());
         assert_eq!(le_bytes(&gy_le).as_slice(), gy_be.as_slice());
 
+        // Validated public key parsing accepts G and real SPKI PEM, rejects off-curve and P-256:
+        let mut raw_96 = gx_be.clone();
+        raw_96.extend_from_slice(&gy_be);
+        assert_eq!(
+            parse_validated_p384_public_key(&raw_96).unwrap(),
+            (
+                gx_be.as_slice().try_into().unwrap(),
+                gy_be.as_slice().try_into().unwrap()
+            )
+        );
+        assert!(parse_validated_p384_public_key(P384_SPKI_PEM.as_bytes()).is_ok());
+        assert!(parse_validated_p384_public_key(P256_SPKI_PEM.as_bytes()).is_err());
+        let mut off_curve = raw_96.clone();
+        off_curve[95] ^= 0x01;
+        assert!(parse_validated_p384_public_key(&off_curve).is_err());
+
         // Reject zero and out-of-range scalars.
         assert!(p384_public_from_private(&[0u8; 48]).is_err());
         assert!(p384_public_from_private(&order_n).is_err());
@@ -1539,7 +1581,153 @@ mod tests {
         let ((r1, s1), (x1, y1)) = p384_sign(&priv_be, &digest).unwrap();
         let ((r2, s2), (x2, y2)) = p384_sign(&priv_be, &digest).unwrap();
         assert_eq!((x1, y1), (x2, y2));
-        assert_ne!((r1, s1), ([0u8; 48], [0u8; 48]));
-        assert_ne!((r2, s2), ([0u8; 48], [0u8; 48]));
+        assert_eq!(p384_verify_le(&x1, &y1, &digest, &r1, &s1), Ok(true));
+        assert_eq!(p384_verify_le(&x2, &y2, &digest, &r2, &s2), Ok(true));
+
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 0x01;
+        assert_eq!(p384_verify_le(&x1, &y1, &bad_digest, &r1, &s1), Ok(false));
+        let mut bad_r = r1;
+        bad_r[0] ^= 0x01;
+        assert_eq!(p384_verify_le(&x1, &y1, &digest, &bad_r, &s1), Ok(false));
+        assert_eq!(
+            p384_verify_le(&x1, &y1, &digest, &[0u8; 48], &s1),
+            Ok(false)
+        );
+        let mut off_y = y1;
+        off_y[0] ^= 0x01;
+        assert_eq!(p384_verify_le(&x1, &off_y, &digest, &r1, &s1), Ok(false));
+    }
+
+    #[test]
+    fn test_wycheproof_p384_kat_signature() {
+        // BoringSSL Wycheproof `ecdsa_secp384r1_sha384_p1363_test.json` tcId 1,
+        // message = b"123400".
+        let wx_be: [u8; 48] = from_hex(
+            "2da57dda1089276a543f9ffdac0bff0d976cad71eb7280e7d9bfd9fee4bdb2f20f47ff888274389772d98cc5752138aa",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let wy_be: [u8; 48] = from_hex(
+            "4b6d054d69dcf3e25ec49df870715e34883b1836197d76f8ad962e78f6571bbc7407b0d6091f9e4d88f014274406174f",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let r_be: [u8; 48] = from_hex(
+            "12b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let s_be: [u8; 48] = from_hex(
+            "1840da9fc1d2f8f8900cf485d5413b8c2574ee3a8d4ca03995ca30240e09513805bf6209b58ac7aa9cff54eecd82b9f1",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let ec_digest = sha384(b"123400").unwrap();
+        let (x_le, y_le, r_le, s_le) = (
+            le_bytes(&wx_be),
+            le_bytes(&wy_be),
+            le_bytes(&r_be),
+            le_bytes(&s_be),
+        );
+        assert_eq!(
+            p384_verify_le(&x_le, &y_le, &ec_digest, &r_le, &s_le),
+            Ok(true)
+        );
+        let mut bad_s_le = s_le;
+        bad_s_le[0] ^= 0x01;
+        assert_eq!(
+            p384_verify_le(&x_le, &y_le, &ec_digest, &r_le, &bad_s_le),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn test_rfc6979_p256_kat_signature() {
+        // RFC 6979 Section A.2.5 (ECDSA P-256, SHA-256, message = b"sample").
+        let x_be: [u8; 32] =
+            from_hex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let y_be: [u8; 32] =
+            from_hex("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let r_be: [u8; 32] =
+            from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let s_be: [u8; 32] =
+            from_hex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let digest = sha256(b"sample");
+        let (x_le, y_le, r_le, s_le) = (
+            le_bytes(&x_be),
+            le_bytes(&y_be),
+            le_bytes(&r_be),
+            le_bytes(&s_be),
+        );
+
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &digest, &r_le, &s_le),
+            Ok(true)
+        );
+
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 0x01;
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &bad_digest, &r_le, &s_le),
+            Ok(false)
+        );
+        let mut bad_r = r_le;
+        bad_r[0] ^= 0x01;
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &digest, &bad_r, &s_le),
+            Ok(false)
+        );
+        let mut bad_s = s_le;
+        bad_s[0] ^= 0x01;
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &digest, &r_le, &bad_s),
+            Ok(false)
+        );
+        // Out-of-range scalars (0 and group order n) and off-curve points must fail cleanly.
+        let p256_order_be: [u8; 32] =
+            from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let order_le = le_bytes(&p256_order_be);
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &digest, &[0u8; 32], &s_le),
+            Ok(false)
+        );
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &digest, &r_le, &[0u8; 32]),
+            Ok(false)
+        );
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &digest, &order_le, &s_le),
+            Ok(false)
+        );
+        assert_eq!(
+            p256_verify_p1363(&x_le, &y_le, &digest, &r_le, &order_le),
+            Ok(false)
+        );
+        let mut off_y = y_le;
+        off_y[0] ^= 0x01;
+        assert_eq!(
+            p256_verify_p1363(&x_le, &off_y, &digest, &r_le, &s_le),
+            Ok(false)
+        );
     }
 }

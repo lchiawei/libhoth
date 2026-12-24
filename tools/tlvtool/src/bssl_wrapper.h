@@ -22,12 +22,16 @@
 extern "C" {
 #endif
 
-// Fixed wire sizes for ML-DSA-44 and ECDSA P-384 primitives.
+// Fixed wire sizes for ML-DSA-44 and ECDSA P-256 / P-384 primitives.
 // LINT.IfChange(bssl_wire_sizes)
 #define TLVTOOL_BSSL_MLDSA44_SEED_BYTES 32u
 #define TLVTOOL_BSSL_MLDSA44_PUBLIC_KEY_BYTES 1312u
 #define TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES 2420u
 #define TLVTOOL_BSSL_MLDSA44_MU_BYTES 64u
+
+#define TLVTOOL_BSSL_P256_SCALAR_BYTES 32u
+#define TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES 64u
+#define TLVTOOL_BSSL_P256_SIGNATURE_BYTES 64u
 
 #define TLVTOOL_BSSL_P384_SCALAR_BYTES 48u
 #define TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES 96u
@@ -127,6 +131,31 @@ int32_t tlvtool_bssl_p384_sign_p1363(
     const uint8_t digest[TLVTOOL_BSSL_SHA384_BYTES],
     uint8_t out_sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES],
     uint8_t out_pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]);
+
+// Verifies a 64-byte big-endian IEEE P1363 signature `r || s` over a 32-byte
+// SHA-256 `digest` against big-endian P-256 public key coordinates `X || Y`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if invalid
+// or key is invalid, and TLVTOOL_BSSL_ERR (-1) on internal error.
+int32_t tlvtool_bssl_p256_verify_p1363(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA256_BYTES],
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P256_SIGNATURE_BYTES]);
+
+// Verifies a 96-byte big-endian IEEE P1363 signature `r || s` over a 48-byte
+// SHA-384 `digest` against big-endian P-384 public key coordinates `X || Y`.
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if invalid
+// or key is invalid, and TLVTOOL_BSSL_ERR (-1) on internal error.
+int32_t tlvtool_bssl_p384_verify_p1363(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA384_BYTES],
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES]);
+
+// Validates that 96-byte big-endian coordinates `X || Y` encode a valid point
+// on the P-384 (`secp384r1`) curve (not at infinity).
+// Returns TLVTOOL_BSSL_OK (1) if valid, TLVTOOL_BSSL_INVALID (0) if off-curve
+// or at infinity, and TLVTOOL_BSSL_ERR (-1) on internal error.
+int32_t tlvtool_bssl_p384_validate_public_key(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]);
 
 // Computes the digest of `num_slices` concatenated byte buffers using the
 // specified `alg` (`TLVTOOL_BSSL_HASH_*`), writing exactly `out_len` bytes to

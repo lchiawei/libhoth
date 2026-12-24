@@ -56,6 +56,12 @@ _Static_assert(MLDSA44_SIGNATURE_BYTES == TLVTOOL_BSSL_MLDSA44_SIGNATURE_BYTES,
                "MLDSA44_SIGNATURE_BYTES mismatch");
 _Static_assert(MLDSA_MU_BYTES == TLVTOOL_BSSL_MLDSA44_MU_BYTES,
                "MLDSA_MU_BYTES mismatch");
+_Static_assert(TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES ==
+                   2u * TLVTOOL_BSSL_P256_SCALAR_BYTES,
+               "P256_PUBLIC_KEY_BYTES mismatch");
+_Static_assert(TLVTOOL_BSSL_P256_SIGNATURE_BYTES ==
+                   2u * TLVTOOL_BSSL_P256_SCALAR_BYTES,
+               "P256_SIGNATURE_BYTES mismatch");
 _Static_assert(TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES ==
                    2u * TLVTOOL_BSSL_P384_SCALAR_BYTES,
                "P384_PUBLIC_KEY_BYTES mismatch");
@@ -338,9 +344,41 @@ cleanup:
   return status;
 }
 
-static int p384_scalar_in_range(const BIGNUM* scalar, const BIGNUM* order) {
+static int ec_scalar_in_range(const BIGNUM* scalar, const BIGNUM* order) {
   return scalar != NULL && order != NULL && !BN_is_negative(scalar) &&
          !BN_is_zero(scalar) && BN_cmp(scalar, order) < 0;
+}
+
+// Parses uncompressed big-endian `X || Y` (`2 * coord_len` bytes) into an
+// on-curve, non-infinity `EC_POINT` on `group`. Writes TLVTOOL_BSSL_OK on
+// success, TLVTOOL_BSSL_INVALID if the coordinates are not a valid curve
+// point, or TLVTOOL_BSSL_ERR on allocation or argument failure.
+static EC_POINT* ec_point_from_xy_be(const EC_GROUP* group,
+                                     const uint8_t* pub_xy_be, size_t coord_len,
+                                     int32_t* out_status) {
+  if (coord_len == 0u || coord_len > TLVTOOL_BSSL_P384_SCALAR_BYTES) {
+    *out_status = TLVTOOL_BSSL_ERR;
+    return NULL;
+  }
+  const size_t pub_len = 2u * coord_len;
+  uint8_t uncompressed[1u + TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES];
+  uncompressed[0] = 0x04u;
+  memcpy(uncompressed + 1u, pub_xy_be, pub_len);
+
+  EC_POINT* pt = EC_POINT_new(group);
+  if (pt == NULL) {
+    *out_status = TLVTOOL_BSSL_ERR;
+    return NULL;
+  }
+  if (!EC_POINT_oct2point(group, pt, uncompressed, 1u + pub_len, NULL) ||
+      EC_POINT_is_at_infinity(group, pt) ||
+      EC_POINT_is_on_curve(group, pt, NULL) != 1) {
+    EC_POINT_free(pt);
+    *out_status = TLVTOOL_BSSL_INVALID;
+    return NULL;
+  }
+  *out_status = TLVTOOL_BSSL_OK;
+  return pt;
 }
 
 // Constructs a validated P-384 EC_KEY (with both private scalar and derived
@@ -371,7 +409,7 @@ static EC_KEY* p384_key_from_private_be(
   if (priv_bn == NULL) {
     goto cleanup;
   }
-  if (!p384_scalar_in_range(priv_bn, order)) {
+  if (!ec_scalar_in_range(priv_bn, order)) {
     *out_status = TLVTOOL_BSSL_INVALID;
     goto cleanup;
   }
@@ -500,6 +538,114 @@ cleanup:
     OPENSSL_cleanse(out_sig_rs_be, TLVTOOL_BSSL_P384_SIGNATURE_BYTES);
     OPENSSL_cleanse(out_pub_xy_be, TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES);
   }
+  ERR_pop_to_mark();
+  return status;
+}
+
+static int32_t bssl_ec_verify_p1363(int nid, size_t coord_len,
+                                    const uint8_t* pub_xy_be,
+                                    const uint8_t* digest, size_t digest_len,
+                                    const uint8_t* sig_rs_be) {
+  if (pub_xy_be == NULL || digest == NULL || sig_rs_be == NULL ||
+      coord_len == 0u || coord_len > TLVTOOL_BSSL_P384_SCALAR_BYTES ||
+      digest_len == 0u) {
+    return TLVTOOL_BSSL_ERR;
+  }
+
+  ERR_set_mark();
+  EC_KEY* key = EC_KEY_new_by_curve_name(nid);
+  EC_POINT* pub_pt = NULL;
+  BIGNUM* r = NULL;
+  BIGNUM* s = NULL;
+  int32_t status = TLVTOOL_BSSL_INVALID;
+
+  if (key == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  const EC_GROUP* group = EC_KEY_get0_group(key);
+  if (group == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  const BIGNUM* order = EC_GROUP_get0_order(group);
+  if (order == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  r = BN_bin2bn(sig_rs_be, coord_len, NULL);
+  s = BN_bin2bn(sig_rs_be + coord_len, coord_len, NULL);
+  if (r == NULL || s == NULL) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  if (!ec_scalar_in_range(r, order) || !ec_scalar_in_range(s, order)) {
+    goto cleanup;
+  }
+  pub_pt = ec_point_from_xy_be(group, pub_xy_be, coord_len, &status);
+  if (pub_pt == NULL) {
+    goto cleanup;
+  }
+  status = TLVTOOL_BSSL_INVALID;
+  if (!EC_KEY_set_public_key(key, pub_pt)) {
+    status = TLVTOOL_BSSL_ERR;
+    goto cleanup;
+  }
+  if (!EC_KEY_check_key(key)) {
+    goto cleanup;
+  }
+  if (ECDSA_verify_p1363(digest, digest_len, sig_rs_be, 2u * coord_len, key) ==
+      1) {
+    status = TLVTOOL_BSSL_OK;
+  }
+
+cleanup:
+  BN_free(r);
+  BN_free(s);
+  EC_POINT_free(pub_pt);
+  EC_KEY_free(key);
+  ERR_pop_to_mark();
+  return status;
+}
+
+int32_t tlvtool_bssl_p256_verify_p1363(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P256_PUBLIC_KEY_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA256_BYTES],
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P256_SIGNATURE_BYTES]) {
+  return bssl_ec_verify_p1363(NID_X9_62_prime256v1,
+                              TLVTOOL_BSSL_P256_SCALAR_BYTES, pub_xy_be, digest,
+                              TLVTOOL_BSSL_SHA256_BYTES, sig_rs_be);
+}
+
+int32_t tlvtool_bssl_p384_verify_p1363(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES],
+    const uint8_t digest[TLVTOOL_BSSL_SHA384_BYTES],
+    const uint8_t sig_rs_be[TLVTOOL_BSSL_P384_SIGNATURE_BYTES]) {
+  return bssl_ec_verify_p1363(NID_secp384r1, TLVTOOL_BSSL_P384_SCALAR_BYTES,
+                              pub_xy_be, digest, TLVTOOL_BSSL_SHA384_BYTES,
+                              sig_rs_be);
+}
+
+int32_t tlvtool_bssl_p384_validate_public_key(
+    const uint8_t pub_xy_be[TLVTOOL_BSSL_P384_PUBLIC_KEY_BYTES]) {
+  if (pub_xy_be == NULL) {
+    return TLVTOOL_BSSL_ERR;
+  }
+
+  ERR_set_mark();
+  EC_GROUP* group = EC_GROUP_new_by_curve_name(NID_secp384r1);
+  EC_POINT* pub_pt = NULL;
+  int32_t status = TLVTOOL_BSSL_ERR;
+
+  if (group == NULL) {
+    goto cleanup;
+  }
+  pub_pt = ec_point_from_xy_be(group, pub_xy_be, TLVTOOL_BSSL_P384_SCALAR_BYTES,
+                               &status);
+
+cleanup:
+  EC_POINT_free(pub_pt);
+  EC_GROUP_free(group);
   ERR_pop_to_mark();
   return status;
 }
