@@ -112,6 +112,11 @@ const P384_SPKI_ALGORITHM_ID: [u8; 16] = [
     0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, // 1.3.132.0.34
 ];
 
+/// DER-encoded ML-DSA-44 OID (`2.16.840.1.101.3.4.3.17`, RFC 9881).
+const MLDSA44_OID_DER: [u8; 11] = [
+    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+];
+
 // -----------------------------------------------------------------------------
 // Encoding Utilities
 // -----------------------------------------------------------------------------
@@ -140,6 +145,55 @@ fn decode_pem(data: &[u8]) -> Option<Vec<u8>> {
     let text = core::str::from_utf8(data).ok()?;
     let body: String = text.lines().filter(|l| !l.starts_with("-----")).collect();
     decode_hex_or_base64(&body)
+}
+
+fn join_lines_zeroizing(lines: &[&str]) -> ZeroizingVec {
+    let mut body_bytes = Vec::with_capacity(lines.iter().map(|l| l.len()).sum());
+    for line in lines {
+        body_bytes.extend_from_slice(line.as_bytes());
+    }
+    ZeroizingVec::new(body_bytes)
+}
+
+/// Strips PEM armour (requiring matching `BEGIN`/`END` headers and strictly
+/// base64-decoding the PEM body) or decodes unarmoured text as hex or standard
+/// base64, zeroing both intermediate and returned buffers on drop.
+fn decode_pem_or_hex_secret(data: &[u8]) -> Option<ZeroizingVec> {
+    let text = core::str::from_utf8(data).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let has_armor = lines.iter().any(|l| l.starts_with("-----"));
+    if has_armor {
+        let first = lines.first()?;
+        let last = lines.last()?;
+        let label = first.strip_prefix("-----BEGIN ")?.strip_suffix("-----")?;
+        if label.is_empty() {
+            return None;
+        }
+        let end_label = last.strip_prefix("-----END ")?.strip_suffix("-----")?;
+        if label != end_label || lines.len() < 3 {
+            return None;
+        }
+        let inner = &lines[1..lines.len() - 1];
+        if inner.iter().any(|l| l.starts_with("-----")) {
+            return None;
+        }
+        let body = join_lines_zeroizing(inner);
+        base64::engine::general_purpose::STANDARD
+            .decode(body.as_slice())
+            .ok()
+            .map(ZeroizingVec::new)
+    } else {
+        let body = join_lines_zeroizing(&lines);
+        let body_str = core::str::from_utf8(body.as_slice()).ok()?;
+        decode_hex_or_base64(body_str).map(ZeroizingVec::new)
+    }
 }
 
 /// Tries `parse` on `data` as given, then on its PEM-decoded body.
@@ -173,7 +227,14 @@ fn words_of<const N: usize, const W: usize>(bytes: &[u8; N]) -> [u32; W] {
 
 const DER_INTEGER: u8 = 0x02;
 const DER_BIT_STRING: u8 = 0x03;
+const DER_OCTET_STRING: u8 = 0x04;
 const DER_SEQUENCE: u8 = 0x30;
+const DER_CTX_PRIM_0: u8 = 0x80;
+const DER_CTX_PRIM_1: u8 = 0x81;
+const DER_CTX_CONS_0: u8 = 0xA0;
+
+/// Length of an ML-DSA-44 expanded private key (FIPS 204 / RFC 9881), in bytes.
+const MLDSA44_EXPANDED_PRIVATE_KEY_LEN: usize = 2560;
 
 /// Reads the next DER `(tag, value)` from `data`, advancing `pos` past it.
 ///
@@ -182,24 +243,33 @@ const DER_SEQUENCE: u8 = 0x30;
 /// untrusted input.
 fn der_next<'a>(data: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
     let tag = *data.get(*pos)?;
-    let first = *data.get(*pos + 1)? as usize;
+    let first = *data.get(pos.checked_add(1)?)? as usize;
     let (len, hdr) = if first < 0x80 {
-        (first, 2)
+        (first, 2usize)
     } else {
         let n = first & 0x7f;
         if n == 0 || n > 4 {
             return None;
         }
-        let len_bytes = data.get(*pos + 2..*pos + 2 + n)?;
-        (
-            len_bytes
-                .iter()
-                .fold(0usize, |acc, b| acc << 8 | *b as usize),
-            2 + n,
-        )
+        let len_start = pos.checked_add(2)?;
+        let len_end = len_start.checked_add(n)?;
+        let len_bytes = data.get(len_start..len_end)?;
+        // Reject non-minimal DER length encodings (leading zero octet or long-form < 128).
+        if len_bytes.first() == Some(&0) {
+            return None;
+        }
+        let len = len_bytes
+            .iter()
+            .fold(0usize, |acc, b| acc << 8 | *b as usize);
+        if len < 0x80 {
+            return None;
+        }
+        (len, 2usize.checked_add(n)?)
     };
-    let value = data.get(*pos + hdr..*pos + hdr + len)?;
-    *pos += hdr + len;
+    let val_start = pos.checked_add(hdr)?;
+    let val_end = val_start.checked_add(len)?;
+    let value = data.get(val_start..val_end)?;
+    *pos = val_end;
     Some((tag, value))
 }
 
@@ -211,12 +281,18 @@ fn der_expect<'a>(data: &'a [u8], pos: &mut usize, tag: u8) -> Option<&'a [u8]> 
     }
 }
 
-/// Strips the sign-padding octet DER adds to non-negative INTEGERs whose top
-/// bit is set.
-fn der_unsigned(value: &[u8]) -> &[u8] {
+/// Validates a DER non-negative `INTEGER` value and strips its sign-padding
+/// `0x00` octet when the top bit of the magnitude is set.
+///
+/// Rejects empty values, negative two's-complement encodings (leading bit set),
+/// and non-minimal leading zero octets (`[0x00, b, ..]` where `b < 0x80`).
+fn der_unsigned(value: &[u8]) -> Option<&[u8]> {
     match value {
-        [0x00, rest @ ..] if !rest.is_empty() => rest,
-        _ => value,
+        [] => None,
+        [first, ..] if *first & 0x80 != 0 => None,
+        [0x00, next, ..] if *next < 0x80 => None,
+        [0x00, rest @ ..] if !rest.is_empty() => Some(rest),
+        _ => Some(value),
     }
 }
 
@@ -296,13 +372,17 @@ pub fn parse_p384_signature(data: &[u8]) -> Result<([u8; 48], [u8; 48])> {
 }
 
 /// Parses a DER `SEQUENCE { INTEGER r, INTEGER s }` ECDSA signature with
-/// `N`-byte scalars.
+/// `N`-byte scalars, rejecting trailing outer or inner bytes and invalid INTEGERs.
 fn parse_der_signature<const N: usize>(data: &[u8]) -> Option<([u8; N], [u8; N])> {
-    let seq = der_expect(data, &mut 0, DER_SEQUENCE)?;
+    let mut outer_pos = 0;
+    let seq = der_expect(data, &mut outer_pos, DER_SEQUENCE)?;
+    if outer_pos != data.len() {
+        return None;
+    }
     let mut pos = 0;
-    let r = left_pad(der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?))?;
-    let s = left_pad(der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?))?;
-    Some((r, s))
+    let r = left_pad(der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?)?)?;
+    let s = left_pad(der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?)?)?;
+    (pos == seq.len()).then_some((r, s))
 }
 
 /// Left-pads a big-endian integer of at most `N` bytes to exactly `N`.
@@ -364,18 +444,140 @@ pub fn parse_mldsa44_signature(data: &[u8]) -> Result<[u8; MLDSA44_SIGNATURE_LEN
         .context("Expected 2420-byte raw, hex, or base64 ML-DSA-44 signature")
 }
 
+/// Strictly parses a DER-encoded PKCS#8 / RFC 5958 `OneAsymmetricKey` for ML-DSA-44
+/// (`OID 2.16.840.1.101.3.4.3.17`, absent algorithm parameters) and extracts the
+/// 32-byte seed from a seed-bearing RFC 9881 / OpenSSL `privateKey` encoding:
+/// - `[0]` implicit primitive `OCTET STRING` of exact 32 bytes (RFC 9881 `seed` CHOICE)
+/// - `OCTET STRING` of exact 32 bytes (wrapped seed)
+/// - `SEQUENCE { OCTET STRING(32), OCTET STRING(2560) }` (RFC 9881 `both` CHOICE)
+///
+/// If an optional v2 `[1] IMPLICIT PublicKey` field is present, verifies it
+/// matches the public key derived from the seed. Rejects SPKI public keys,
+/// expanded-only 2560-byte private keys, wrong OIDs or unexpected algorithm
+/// parameters, and any trailing bytes.
+fn parse_mldsa44_pkcs8_der(bytes: &[u8]) -> Option<ZeroizingBytes<MLDSA44_PRIVATE_SEED_BYTES>> {
+    let mut outer_pos = 0;
+    let pki = der_expect(bytes, &mut outer_pos, DER_SEQUENCE)?;
+    if outer_pos != bytes.len() {
+        return None;
+    }
+
+    let mut pos = 0;
+    let version = der_expect(pki, &mut pos, DER_INTEGER)?;
+    let allow_public_key = match version {
+        [0x00] => false,
+        [0x01] => true,
+        _ => return None,
+    };
+
+    let alg_id = der_expect(pki, &mut pos, DER_SEQUENCE)?;
+    if alg_id != MLDSA44_OID_DER {
+        return None;
+    }
+
+    let priv_key = der_expect(pki, &mut pos, DER_OCTET_STRING)?;
+
+    // Optional RFC 5958 trailing fields: [0] IMPLICIT Attributes and (v2 only) [1] IMPLICIT PublicKey.
+    if pos < pki.len() && pki.get(pos) == Some(&DER_CTX_CONS_0) {
+        let _attrs = der_expect(pki, &mut pos, DER_CTX_CONS_0)?;
+    }
+    let embedded_pub_key =
+        if allow_public_key && pos < pki.len() && pki.get(pos) == Some(&DER_CTX_PRIM_1) {
+            Some(der_expect(pki, &mut pos, DER_CTX_PRIM_1)?)
+        } else {
+            None
+        };
+    if pos != pki.len() {
+        return None;
+    }
+
+    let mut inner_pos = 0;
+    let (inner_tag, inner_val) = der_next(priv_key, &mut inner_pos)?;
+    if inner_pos != priv_key.len() {
+        return None;
+    }
+
+    let seed_slice: &[u8] = match inner_tag {
+        DER_CTX_PRIM_0 | DER_OCTET_STRING => inner_val,
+        DER_SEQUENCE => {
+            // RFC 9881 Section 6 `both` choice (`SEQUENCE { seed, expandedKey }`):
+            // BoringSSL's public `openssl/mldsa.h` API does not expose expanded-key
+            // serialization for direct byte comparison, so `seed` is authoritative and
+            // any optional v2 `publicKey` field is cross-checked below against
+            // `mldsa44_pub_from_seed(&seed)`.
+            let mut seq_pos = 0;
+            let seed_bytes = der_expect(inner_val, &mut seq_pos, DER_OCTET_STRING)?;
+            let expanded_bytes = der_expect(inner_val, &mut seq_pos, DER_OCTET_STRING)?;
+            if seq_pos != inner_val.len()
+                || expanded_bytes.len() != MLDSA44_EXPANDED_PRIVATE_KEY_LEN
+            {
+                return None;
+            }
+            seed_bytes
+        }
+        _ => return None,
+    };
+    let seed = ZeroizingBytes::from_slice(seed_slice)?;
+
+    if let Some(pk_bits) = embedded_pub_key {
+        let [0x00, expected_pk @ ..] = pk_bits else {
+            return None;
+        };
+        if expected_pk.len() != MLDSA44_PUBLIC_KEY_LEN {
+            return None;
+        }
+        let mut derived_pk = [0u8; MLDSA44_PUBLIC_KEY_LEN];
+        crate::bssl::mldsa44_pub_from_seed(&seed, &mut derived_pk).ok()?;
+        if derived_pk.as_slice() != expected_pk {
+            return None;
+        }
+    }
+
+    Some(seed)
+}
+
+/// Parses a 32-byte ML-DSA-44 private seed from raw 32 bytes, hex/base64/PEM,
+/// or a strict PKCS#8 / RFC 5958 DER/PEM `OneAsymmetricKey` tagged with the
+/// ML-DSA-44 OID.
+pub fn parse_mldsa44_private_seed(
+    data: &[u8],
+) -> Result<ZeroizingBytes<MLDSA44_PRIVATE_SEED_BYTES>> {
+    if let Some(seed) = ZeroizingBytes::from_slice(data) {
+        return Ok(seed);
+    }
+    if let Some(decoded) = decode_pem_or_hex_secret(data) {
+        if let Some(seed) = ZeroizingBytes::from_slice(decoded.as_slice()) {
+            return Ok(seed);
+        }
+        if let Some(seed) = parse_mldsa44_pkcs8_der(decoded.as_slice()) {
+            return Ok(seed);
+        }
+    }
+    if let Some(seed) = parse_mldsa44_pkcs8_der(data) {
+        return Ok(seed);
+    }
+    Err(anyhow!(
+        "Expected 32-byte raw, PEM/hex, or PKCS#8 ML-DSA-44 private seed"
+    ))
+}
+
 // -----------------------------------------------------------------------------
 // RSA Public Key Parsing
 // -----------------------------------------------------------------------------
 
 /// Parses a PKCS#1 `RSAPublicKey ::= SEQUENCE { modulus, publicExponent }`
-/// into big-endian `(n, e)` with DER sign padding removed.
+/// into big-endian `(n, e)` with DER sign padding removed, rejecting trailing
+/// outer or inner bytes and invalid INTEGERs.
 fn rsa_pkcs1(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    let seq = der_expect(data, &mut 0, DER_SEQUENCE)?;
+    let mut outer_pos = 0;
+    let seq = der_expect(data, &mut outer_pos, DER_SEQUENCE)?;
+    if outer_pos != data.len() {
+        return None;
+    }
     let mut pos = 0;
-    let n = der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?);
-    let e = der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?);
-    Some((n, e))
+    let n = der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?)?;
+    let e = der_unsigned(der_expect(seq, &mut pos, DER_INTEGER)?)?;
+    (pos == seq.len()).then_some((n, e))
 }
 
 /// Parses either a PKCS#1 `RSAPublicKey` or an X.509 `SubjectPublicKeyInfo`
@@ -854,6 +1056,39 @@ mod tests {
         assert!(parse_p256_signature(&[0x02, 0x01, 0x01]).is_err());
         // A long-form length with an absurd octet count.
         assert!(parse_p256_signature(&[0x30, 0x85, 1, 1, 1, 1, 1]).is_err());
+        // Trailing bytes after outer SEQUENCE.
+        assert!(
+            parse_p256_signature(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x00]).is_err()
+        );
+        // Extra trailing element inside SEQUENCE.
+        assert!(
+            parse_p256_signature(&[
+                0x30, 0x09, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03
+            ])
+            .is_err()
+        );
+        // Empty INTEGER.
+        assert!(parse_p256_signature(&[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01]).is_err());
+        // Negative two's-complement INTEGER (high bit set without leading 0x00).
+        assert!(parse_p256_signature(&[0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01]).is_err());
+        // Non-minimal leading zero octet in INTEGER.
+        assert!(
+            parse_p256_signature(&[0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01]).is_err()
+        );
+
+        // Same strict DER rejections for PKCS#1 RSA keys.
+        let mut pkcs1_trailing = rsa_pkcs1_der::<256>(&RSA_PUBLIC_EXPONENT_F4);
+        pkcs1_trailing.push(0x00);
+        assert!(parse_rsa_public_key::<256>(&pkcs1_trailing).is_err());
+        assert!(rsa_pkcs1(&[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x03]).is_none());
+        assert!(rsa_pkcs1(&[0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x03]).is_none());
+        assert!(rsa_pkcs1(&[0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x03]).is_none());
+        assert!(
+            rsa_pkcs1(&[
+                0x30, 0x09, 0x02, 0x01, 0x01, 0x02, 0x01, 0x03, 0x02, 0x01, 0x00
+            ])
+            .is_none()
+        );
     }
 
     #[test]
@@ -951,6 +1186,135 @@ mod tests {
         assert!(
             KeyMaterial::parse(Algorithm::P256, KeyBytes::Hybrid { ec: &raw, pq: &raw }).is_err()
         );
+    }
+
+    #[test]
+    fn test_mldsa44_private_seed_parsing() {
+        let seed: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+
+        // 1. Raw 32-byte seed:
+        assert_eq!(&*parse_mldsa44_private_seed(&seed).unwrap(), &seed);
+
+        // 2. Hex-encoded seed:
+        let hex_seed = to_hex(&seed);
+        assert_eq!(
+            &*parse_mldsa44_private_seed(hex_seed.as_bytes()).unwrap(),
+            &seed
+        );
+
+        // 3. PKCS#8 DER with OCTET STRING (0x04, 0x20):
+        let mut pkcs8_octet = vec![0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09];
+        pkcs8_octet.extend_from_slice(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11]);
+        pkcs8_octet.extend_from_slice(&[0x04, 0x22, 0x04, 0x20]);
+        pkcs8_octet.extend_from_slice(&seed);
+        assert_eq!(&*parse_mldsa44_private_seed(&pkcs8_octet).unwrap(), &seed);
+
+        // 4. RFC 9881 PKCS#8 DER with context-specific [0] primitive (0x80, 0x20):
+        let mut pkcs8_rfc9881 = vec![0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09];
+        pkcs8_rfc9881.extend_from_slice(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11]);
+        pkcs8_rfc9881.extend_from_slice(&[0x04, 0x22, 0x80, 0x20]);
+        pkcs8_rfc9881.extend_from_slice(&seed);
+        assert_eq!(&*parse_mldsa44_private_seed(&pkcs8_rfc9881).unwrap(), &seed);
+
+        // 5. PEM-armoured RFC 9881 PKCS#8:
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&pkcs8_rfc9881)
+        );
+        assert_eq!(&*parse_mldsa44_private_seed(pem.as_bytes()).unwrap(), &seed);
+
+        // 6. RFC 9881 `both` CHOICE: SEQUENCE { OCTET STRING(32), OCTET STRING(2560) }:
+        let mut both_seq_body = vec![0x04, 0x20];
+        both_seq_body.extend_from_slice(&seed);
+        both_seq_body.extend_from_slice(&[0x04, 0x82, 0x0a, 0x00]);
+        both_seq_body.extend_from_slice(&[0xABu8; MLDSA44_EXPANDED_PRIVATE_KEY_LEN]);
+        let mut both_priv_val = vec![
+            0x30,
+            0x82,
+            (both_seq_body.len() >> 8) as u8,
+            both_seq_body.len() as u8,
+        ];
+        both_priv_val.extend_from_slice(&both_seq_body);
+        let mut both_pki_body = vec![0x02, 0x01, 0x00, 0x30, 0x0b];
+        both_pki_body.extend_from_slice(&MLDSA44_OID_DER);
+        both_pki_body.extend_from_slice(&[
+            0x04,
+            0x82,
+            (both_priv_val.len() >> 8) as u8,
+            both_priv_val.len() as u8,
+        ]);
+        both_pki_body.extend_from_slice(&both_priv_val);
+        let mut pkcs8_both = vec![
+            0x30,
+            0x82,
+            (both_pki_body.len() >> 8) as u8,
+            both_pki_body.len() as u8,
+        ];
+        pkcs8_both.extend_from_slice(&both_pki_body);
+        assert_eq!(&*parse_mldsa44_private_seed(&pkcs8_both).unwrap(), &seed);
+
+        // 7. Trailing bytes and SPKI public keys must be rejected:
+        let mut pkcs8_trailing = pkcs8_rfc9881.clone();
+        pkcs8_trailing.push(0x00);
+        assert!(parse_mldsa44_private_seed(&pkcs8_trailing).is_err());
+        assert!(parse_mldsa44_private_seed(MLDSA44_SPKI_PEM.as_bytes()).is_err());
+
+        // 8. Expanded-only ML-DSA-44 PKCS#8 private key must be rejected:
+        let mut expanded_payload = vec![0x42u8; MLDSA44_EXPANDED_PRIVATE_KEY_LEN];
+        expanded_payload[100] = 0x04;
+        expanded_payload[101] = 0x20;
+        let mut pki_body = vec![0x02, 0x01, 0x00, 0x30, 0x0b];
+        pki_body.extend_from_slice(&MLDSA44_OID_DER);
+        pki_body.extend_from_slice(&[
+            0x04,
+            0x82,
+            (expanded_payload.len() >> 8) as u8,
+            expanded_payload.len() as u8,
+        ]);
+        pki_body.extend_from_slice(&expanded_payload);
+        let mut pkcs8_exp = vec![
+            0x30,
+            0x82,
+            (pki_body.len() >> 8) as u8,
+            pki_body.len() as u8,
+        ];
+        pkcs8_exp.extend_from_slice(&pki_body);
+        assert!(parse_mldsa44_private_seed(&pkcs8_exp).is_err());
+
+        // 9. RFC 5958 v2 PKCS#8 with optional [1] IMPLICIT PublicKey: matching succeeds, mismatch fails.
+        let mut derived_pk = [0u8; MLDSA44_PUBLIC_KEY_LEN];
+        mldsa44_pub_from_seed(&seed, &mut derived_pk).unwrap();
+        let build_v2 = |pk_bytes: &[u8]| {
+            let mut body = vec![0x02, 0x01, 0x01, 0x30, 0x0b];
+            body.extend_from_slice(&MLDSA44_OID_DER);
+            body.extend_from_slice(&[0x04, 0x22, 0x80, 0x20]);
+            body.extend_from_slice(&seed);
+            let pk_field_len = 1 + pk_bytes.len();
+            body.extend_from_slice(&[
+                DER_CTX_PRIM_1,
+                0x82,
+                (pk_field_len >> 8) as u8,
+                pk_field_len as u8,
+                0x00,
+            ]);
+            body.extend_from_slice(pk_bytes);
+            let mut out = vec![0x30, 0x82, (body.len() >> 8) as u8, body.len() as u8];
+            out.extend_from_slice(&body);
+            out
+        };
+        assert_eq!(
+            &*parse_mldsa44_private_seed(&build_v2(&derived_pk)).unwrap(),
+            &seed
+        );
+        let mut wrong_pk = derived_pk;
+        wrong_pk[0] ^= 0x01;
+        assert!(parse_mldsa44_private_seed(&build_v2(&wrong_pk)).is_err());
+
+        // 10. Non-minimal DER length encodings must be rejected.
+        assert!(der_next(&[0x04, 0x81, 0x05, 1, 2, 3, 4, 5], &mut 0).is_none());
+        let mut leading_zero = vec![0x04, 0x82, 0x00, 0x80];
+        leading_zero.resize(4 + 0x80, 0xaa);
+        assert!(der_next(&leading_zero, &mut 0).is_none());
     }
 
     #[test]
