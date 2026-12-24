@@ -37,6 +37,8 @@ pub use verifier::SliceRegionHasher;
 pub use verifier::VerifiedKrr;
 pub use verifier::parse_and_verify_krr;
 pub use verifier::parse_and_verify_krr_with_pin;
+pub use verifier::scan_flash_for_imgdesc;
+pub use verifier::try_extract_imgc_or_imgd_at;
 
 use crate::bssl::BsslBackendError;
 use alloc::format;

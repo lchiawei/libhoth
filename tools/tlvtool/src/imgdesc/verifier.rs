@@ -31,21 +31,33 @@ use openprot_imgdesc::ByteSpan;
 use openprot_imgdesc::DescriptorSource;
 use openprot_imgdesc::DescriptorVerifier;
 use openprot_imgdesc::HashAlgorithm;
+use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
 use openprot_imgdesc::ImgDescCrypto;
+use openprot_imgdesc::MAX_FIRMWARE_IMGD_WORDS;
+use openprot_imgdesc::MAX_STREAMED_SIGCS;
+use openprot_imgdesc::REGION_ALIGNMENT;
 use openprot_imgdesc::RegionHasher;
+use openprot_imgdesc::SIGC_WORK_WORDS;
+use openprot_imgdesc::SUB_IMG_DESCRIPTOR_MAGIC;
 use openprot_imgdesc::SigcSpan;
+use openprot_imgdesc::SliceSource;
 use openprot_imgdesc::StructureValidator;
 use openprot_imgdesc::ValidationError;
 use openprot_imgdesc::ValidationOptions;
 use openprot_imgdesc::VerifiedSigcInfo;
+use openprot_imgdesc::parse_and_validate_imgd_with_options;
 use openprot_imgdesc::parse_and_validate_krr_root;
+use openprot_imgdesc::peek_streamed_imgd_words;
+use openprot_imgdesc::stream_and_validate_imgc;
 use openprot_imgdesc::validate_sigc_structure;
 use openprot_imgdesc::verify_imgd_sigc_with_crypto;
 use openprot_imgdesc::verify_krr_authorized_spans_streaming;
 use openprot_imgdesc::verify_self_consistent_sigcs_streaming;
 use openprot_imgdesc::verify_sigc_with_crypto;
 use openprot_tlv::TlvData;
+use openprot_tlv::TlvHeader;
 use openprot_tlv::TlvItem;
+use openprot_tlv::TlvObject;
 use openprot_tlv::TlvQuery;
 use proto::crypto::PublicKeyExt;
 use proto::crypto::PublicKeyKeyMaterial;
@@ -54,6 +66,7 @@ use proto::crypto::SignatureExt;
 use proto::crypto::SignatureSignature;
 use proto::key_rotation::SealedDescriptorExt;
 use proto::key_rotation::SignedDescriptorExt;
+use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
 /// Distinct `ValidationError::CryptoBackendError` codes emitted by host BoringSSL adapters.
@@ -61,6 +74,9 @@ pub const CRYPTO_BACKEND_ERR_P384: u32 = 1;
 pub const CRYPTO_BACKEND_ERR_MLDSA44: u32 = 2;
 pub const CRYPTO_BACKEND_ERR_HASH: u32 = 3;
 pub const CRYPTO_BACKEND_ERR_P256: u32 = 4;
+
+/// Maximum `SigcSpan` capacity dynamically allocated by host streaming helpers.
+const MAX_HOST_STREAMED_SIGCS: usize = 256;
 
 /// Host BoringSSL implementation of [`ImgDescCrypto`] (computes `SHA-384(message)` for
 /// ECDSA P-384, FIPS 204 Pure ML-DSA-44 verification over raw `message` bytes, and
@@ -155,6 +171,58 @@ impl<'a> DescriptorVerifier for HostDescriptorVerifier<'a> {
             work_buf,
         )
     }
+}
+
+/// Allocates host-sized streaming scratch buffers for an `IMGC` at `stream_offset` and retries
+/// `f` with doubling `SigcSpan` capacity (up to [`MAX_HOST_STREAMED_SIGCS`]) on `TooManySignatures`.
+fn with_dynamic_streaming_buffers<T, F>(
+    source_bytes: &[u8],
+    stream_offset: usize,
+    mut f: F,
+) -> core::result::Result<T, ValidationError>
+where
+    F: FnMut(
+        &SliceSource<'_>,
+        &mut [u32],
+        &mut [u32],
+        &mut [SigcSpan],
+    ) -> core::result::Result<T, ValidationError>,
+{
+    let source = SliceSource(source_bytes);
+    let imgd_words = peek_streamed_imgd_words(&source, stream_offset)
+        .unwrap_or(MAX_FIRMWARE_IMGD_WORDS)
+        .max(MAX_FIRMWARE_IMGD_WORDS);
+    let imgc_total_words = source_bytes
+        .get(stream_offset..stream_offset.saturating_add(size_of::<TlvHeader>()))
+        .and_then(|hdr_bytes| TlvHeader::read_from_bytes(hdr_bytes).ok())
+        .map(|hdr| 2usize.saturating_add(usize::from(hdr.word_len)))
+        .unwrap_or(SIGC_WORK_WORDS);
+    let mut imgd_buf = vec![0u32; imgd_words];
+    let mut work_buf = vec![0u32; SIGC_WORK_WORDS.max(imgc_total_words)];
+    let mut span_cap = MAX_STREAMED_SIGCS;
+    loop {
+        let mut spans = vec![SigcSpan::default(); span_cap];
+        match f(&source, &mut imgd_buf, &mut work_buf, &mut spans) {
+            Err(ValidationError::TooManySignatures) if span_cap < MAX_HOST_STREAMED_SIGCS => {
+                span_cap = (span_cap * 2).min(MAX_HOST_STREAMED_SIGCS);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Validates a standalone `IMGC` buffer through the unified streaming engine with dynamically
+/// sized `IMGD` and `SIGC` span buffers, returning `(raw_imgd_bytes, sigc_count)`.
+pub(crate) fn stream_validate_standalone_imgc(
+    bytes: &[u8],
+    options: &ValidationOptions,
+) -> core::result::Result<(Vec<u8>, usize), ValidationError> {
+    let validator = HostStructureValidator { options: *options };
+    with_dynamic_streaming_buffers(bytes, 0, |source, imgd_buf, work_buf, spans| {
+        let (imgd, sigc_count) =
+            stream_and_validate_imgc(source, 0, &validator, imgd_buf, work_buf, spans)?;
+        Ok((imgd.container.as_bytes().to_vec(), sigc_count))
+    })
 }
 
 /// Host implementation of [`RegionHasher`] operating over an in-memory flash image slice.
@@ -425,6 +493,194 @@ pub fn parse_and_verify_krr_with_pin(
             trust_mode,
         })
     })
+}
+
+/// Finds the byte slice of the `IMGD` magic identifier (`"ImageDescriptor\0"` or
+/// `"SubImgDescriptor"`) inside a valid `IMGC` or `IMGD` container slice.
+///
+/// Matches `shared/openprot/imgdesc/streaming.rs`: inside an `IMGC`, `IMGD` must be the
+/// immediate first child at offset `size_of::<TlvHeader>()`.
+fn find_imgd_magic_in_container(container_bytes: &[u8], root_tag: u32) -> Option<&[u8]> {
+    let hdr_len = size_of::<TlvHeader>();
+    if root_tag == proto::imgdesc::ImageDescriptor::TAG {
+        let magic = container_bytes.get(hdr_len..hdr_len + 16)?;
+        return (magic == IMG_DESCRIPTOR_MAGIC || magic == SUB_IMG_DESCRIPTOR_MAGIC)
+            .then_some(magic);
+    }
+    if root_tag != proto::imgdesc::ImageDescriptorContainer::TAG {
+        return None;
+    }
+    let child_hdr = TlvHeader::read_from_bytes(container_bytes.get(hdr_len..hdr_len * 2)?).ok()?;
+    if child_hdr.tag != proto::imgdesc::ImageDescriptor::TAG
+        || child_hdr.reserved != 0
+        || child_hdr.flags.into_bits() != 0
+    {
+        return None;
+    }
+    let child_total = hdr_len.checked_add(usize::from(child_hdr.word_len) * 4)?;
+    let child_end = hdr_len.checked_add(child_total)?;
+    if child_end > container_bytes.len() {
+        return None;
+    }
+    let magic = container_bytes.get(hdr_len * 2..hdr_len * 2 + 16)?;
+    (magic == IMG_DESCRIPTOR_MAGIC || magic == SUB_IMG_DESCRIPTOR_MAGIC).then_some(magic)
+}
+
+/// Parses the leading `IMGC` or `IMGD` container header and `IMGD.identifier` once,
+/// returning `(container_bytes, is_imgc, is_sub_descriptor)`.
+fn extract_imgc_or_imgd_meta(slice: &[u8]) -> Option<(&[u8], bool, bool)> {
+    let header_bytes = slice.get(..size_of::<TlvHeader>())?;
+    let header = TlvHeader::read_from_bytes(header_bytes).ok()?;
+    if header.reserved != 0 || header.flags.into_bits() != 0 || header.word_len == 0 {
+        return None;
+    }
+    let is_imgc = if header.tag == proto::imgdesc::ImageDescriptorContainer::TAG {
+        true
+    } else if header.tag == proto::imgdesc::ImageDescriptor::TAG {
+        false
+    } else {
+        return None;
+    };
+    let total_bytes = size_of::<TlvHeader>() + usize::from(header.word_len) * 4;
+    let container_bytes = slice.get(..total_bytes)?;
+    let magic = find_imgd_magic_in_container(container_bytes, header.tag)?;
+    Some((container_bytes, is_imgc, magic == SUB_IMG_DESCRIPTOR_MAGIC))
+}
+
+/// Checks if `slice` begins with a valid `IMGC` or `IMGD` container whose `IMGD.identifier`
+/// is `"ImageDescriptor\0"` or `"SubImgDescriptor"`, returning the exact container byte slice.
+pub fn try_extract_imgc_or_imgd_at(slice: &[u8]) -> Option<&[u8]> {
+    extract_imgc_or_imgd_meta(slice).map(|(bytes, _, _)| bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DescriptorPriority {
+    Unsigned = 0,
+    SignedSubImgc = 1,
+    SignedPrimaryImgcUnaligned = 2,
+    SignedPrimaryImgcAligned = 3,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScannedCandidate<'a> {
+    offset: usize,
+    bytes: &'a [u8],
+    priority: DescriptorPriority,
+}
+
+fn try_extract_imgc_or_imgd_with_priority<'a>(
+    slice: &'a [u8],
+    offset: usize,
+    base_validation: &ValidationOptions,
+    preferred_primary_align: u32,
+) -> Option<(&'a [u8], DescriptorPriority)> {
+    let (container_bytes, is_imgc, is_sub) = extract_imgc_or_imgd_meta(slice)?;
+    if is_sub && !base_validation.allow_sub_image_descriptor {
+        return None;
+    }
+
+    let offset_u32 = u32::try_from(offset).ok()?;
+    let opts = base_validation.with_offsets(Some(offset_u32), base_validation.flash_size);
+
+    if is_imgc {
+        // Validate structural framing and offset binding so relocated or malformed decoy
+        // IMGC containers in earlier flash sectors do not shadow the real IMGC.
+        let (_, sigc_count) = stream_validate_standalone_imgc(container_bytes, &opts).ok()?;
+        if sigc_count > 0 {
+            if is_sub {
+                return Some((container_bytes, DescriptorPriority::SignedSubImgc));
+            }
+            let aligned =
+                preferred_primary_align >= 4 && offset_u32.is_multiple_of(preferred_primary_align);
+            let prio = if aligned {
+                DescriptorPriority::SignedPrimaryImgcAligned
+            } else {
+                DescriptorPriority::SignedPrimaryImgcUnaligned
+            };
+            return Some((container_bytes, prio));
+        }
+    } else {
+        // Structurally validate bare IMGD so a coincidental 28-byte header/offset match
+        // cannot shadow a real unsigned IMGD later in flash.
+        with_aligned_tlv_bytes(container_bytes, |aligned| {
+            parse_and_validate_imgd_with_options(aligned, &opts, None)
+                .map(|_| ())
+                .map_err(ImgDescError::Validation)
+        })
+        .ok()?;
+    }
+    Some((container_bytes, DescriptorPriority::Unsigned))
+}
+
+fn collect_flash_candidates<'a>(
+    flash_bytes: &'a [u8],
+    step: usize,
+    base_validation: &ValidationOptions,
+    preferred_primary_align: u32,
+) -> Vec<ScannedCandidate<'a>> {
+    let step = step.max(4);
+    let mut candidates = Vec::new();
+    let mut offset = 0usize;
+    while let Some(tail) = flash_bytes.get(offset..) {
+        if tail.is_empty() {
+            break;
+        }
+        if let Some((bytes, priority)) = try_extract_imgc_or_imgd_with_priority(
+            tail,
+            offset,
+            base_validation,
+            preferred_primary_align,
+        ) {
+            candidates.push(ScannedCandidate {
+                offset,
+                bytes,
+                priority,
+            });
+        }
+        offset = match offset.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    // Highest priority first, preserving ascending flash offset within each tier.
+    candidates.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.offset.cmp(&b.offset))
+    });
+    candidates
+}
+
+/// Scans `flash_bytes` at 4 KiB (`REGION_ALIGNMENT`) sector boundaries (and offset 0)
+/// for a valid `IMGC` or `IMGD` container whose `descriptor_offset` matches its flash offset,
+/// preferring an aligned signed primary `IMGC` (`"ImageDescriptor\0"`) over an unaligned primary
+/// `IMGC` over a signed `"SubImgDescriptor"` `IMGC` over an unsigned `IMGD`.
+pub fn scan_flash_for_imgdesc(flash_bytes: &[u8]) -> ImgDescResult<(usize, &[u8])> {
+    let flash_size = u32::try_from(flash_bytes.len()).map_err(|_| {
+        ImgDescError::InvalidConfig("Flash image size exceeds u32::MAX (4 GiB)".to_string())
+    })?;
+    let mut scan_opts = ValidationOptions::permissive();
+    scan_opts.allow_sub_image_descriptor = true;
+    scan_opts.flash_size = Some(flash_size);
+    let primary_align = ValidationOptions::default().descriptor_alignment;
+    let candidates = collect_flash_candidates(
+        flash_bytes,
+        REGION_ALIGNMENT as usize,
+        &scan_opts,
+        primary_align,
+    );
+    if let Some(best) = candidates.first() {
+        return Ok((best.offset, best.bytes));
+    }
+    // Fallback for 4-byte-aligned SubImgDescriptor containers when none are at 4 KiB boundaries.
+    let sub_candidates = collect_flash_candidates(flash_bytes, 4, &scan_opts, primary_align);
+    if let Some(best) = sub_candidates.first() {
+        return Ok((best.offset, best.bytes));
+    }
+    Err(ImgDescError::Tlv(format!(
+        "No valid ImageDescriptor (IMGC/IMGD) found in {} bytes",
+        flash_bytes.len()
+    )))
 }
 
 #[cfg(test)]
@@ -945,5 +1201,51 @@ mod tests {
                 ValidationError::InvalidEcdsaSignature
             ))
         ));
+    }
+
+    #[test]
+    fn test_scan_flash_prefers_bound_imgd_and_requires_imgd_first_in_imgc() {
+        let mut buf = vec![0u32; 256];
+        let (imgd_data, mut imgd) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut buf).unwrap();
+        imgd_data.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd_data.descriptor_offset = 0x0001_0000;
+        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
+        vers.security_version = 1;
+        vers.image_vendor.name = *b"GOOGLE\0\0";
+        vers.image_family.name = *b"TESTFAM\0";
+        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
+        let reg = imgd.add::<proto::imgdesc::Region>().unwrap();
+        reg.name = *b"IMGDESC\0";
+        reg.offset = 0x0001_0000;
+        reg.size = 0x0001_0000;
+        reg.version = 1;
+        let imgd_bytes = imgd.finish().into_bytes(&buf).unwrap().to_vec();
+
+        let mut flash = vec![0xFFu8; 0x2_0000];
+        // Place a relocated decoy copy at offset 0 (bound to 0x10000) and real copy at 0x10000.
+        flash[..imgd_bytes.len()].copy_from_slice(&imgd_bytes);
+        flash[0x1_0000..0x1_0000 + imgd_bytes.len()].copy_from_slice(&imgd_bytes);
+
+        let (found_off, found_bytes) = scan_flash_for_imgdesc(&flash).unwrap();
+        assert_eq!(found_off, 0x1_0000);
+        assert_eq!(found_bytes, imgd_bytes.as_slice());
+        assert_eq!(
+            try_extract_imgc_or_imgd_at(&flash[0x1_0000..]),
+            Some(imgd_bytes.as_slice())
+        );
+
+        // An IMGC with an unknown child BEFORE IMGD must be rejected (matches streaming.rs).
+        let mut bad_imgc_words = vec![
+            proto::imgdesc::ImageDescriptorContainer::TAG,
+            (3 + imgd_bytes.len() / 4) as u32,
+            u32::from_le_bytes(*b"UNKN"),
+            1,
+            0xdead_beef,
+        ];
+        for chunk in imgd_bytes.as_chunks::<4>().0 {
+            bad_imgc_words.push(u32::from_le_bytes(*chunk));
+        }
+        assert!(try_extract_imgc_or_imgd_at(bad_imgc_words.as_bytes()).is_none());
     }
 }
