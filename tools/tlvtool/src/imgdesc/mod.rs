@@ -20,6 +20,7 @@ pub(crate) mod config;
 pub(crate) mod verifier;
 
 pub use builder::ImgDescSignAlg;
+pub use builder::UnsignedImgDesc;
 pub use builder::build_public_key_proto;
 pub use builder::build_sigc_proto;
 pub use builder::build_signature_proto;

@@ -14,21 +14,37 @@
 
 //! `ImageDescriptor` (`IMGD`) and `ImageDescriptorContainer` (`IMGC`) builders.
 
+use crate::crypto::MLDSA44_MU_BYTES;
 use crate::crypto::MLDSA44_PUBLIC_KEY_LEN;
 use crate::crypto::MLDSA44_SIGNATURE_LEN;
 use crate::crypto::P384_PUBLIC_KEY_LEN;
 use crate::crypto::P384_SCALAR_BYTES;
+use crate::crypto::compute_mldsa44_mu;
 use crate::crypto::from_hex;
 use crate::crypto::le_bytes;
+use crate::crypto::sha256;
+use crate::crypto::sha384;
 use crate::imgdesc::ImgDescError;
 use crate::imgdesc::ImgDescResult;
 use crate::imgdesc::config::PublicKeyConfig;
 use crate::imgdesc::config::SignatureContainerConfig;
 use crate::imgdesc::config::SignatureDataConfig;
 use crate::imgdesc::config::parse_key_domain;
+use crate::imgdesc::verifier::stream_validate_standalone_imgc;
+use crate::imgdesc::with_aligned_tlv_bytes;
 use alloc::format;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use openprot_imgdesc::HashAlgorithm;
+use openprot_imgdesc::ValidationOptions;
+use openprot_imgdesc::parse_single_root;
+use openprot_imgdesc::validate_imgd_structure_with_options;
+use openprot_tlv::TlvData;
+use openprot_tlv::TlvObject;
+use openprot_tlv::TlvQuery;
+use proto::imgdesc::ImageDescriptorExt;
+use std::path::Path;
+use zerocopy::IntoBytes;
 
 /// Supported signing and attachment algorithms for `tlvtool imgdesc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +339,147 @@ pub fn build_sigc_proto(
     }))
 }
 
+fn bytes_to_words(bytes: &[u8]) -> ImgDescResult<Vec<u32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ImgDescError::Tlv(format!(
+            "TLV buffer length ({} bytes) is not 4-byte aligned",
+            bytes.len()
+        )));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect())
+}
+
+/// A validated unsigned `ImageDescriptor` (`IMGD`) wire image (stored 4-byte aligned) and its
+/// `SHA-256` and `SHA-384` digests.
+#[derive(Debug, Clone)]
+pub struct UnsignedImgDesc {
+    tlv_words: Vec<u32>,
+    imgd_digest: [u8; 32],
+    imgd_sha384: [u8; 48],
+    descriptor_offset: u32,
+    image_domain: proto::imgdesc::ImageDomain,
+}
+
+impl UnsignedImgDesc {
+    /// Parses and validates an unsigned `IMGD` (or extracts the inner `IMGD` from an `IMGC`)
+    /// using wire-framing [`ValidationOptions::permissive`].
+    pub fn from_bytes(bytes: &[u8]) -> ImgDescResult<Self> {
+        Self::from_bytes_with_options(bytes, &ValidationOptions::permissive())
+    }
+
+    /// Parses and validates an unsigned `IMGD` (or extracts the inner `IMGD` from an `IMGC`)
+    /// against `options`.
+    pub fn from_bytes_with_options(
+        bytes: &[u8],
+        options: &ValidationOptions,
+    ) -> ImgDescResult<Self> {
+        with_aligned_tlv_bytes(bytes, |aligned| {
+            let first = parse_single_root(aligned).map_err(ImgDescError::Validation)?;
+
+            let tlv_words = if let Some(imgd) = first.cast::<proto::imgdesc::ImageDescriptor>() {
+                validate_imgd_structure_with_options(&imgd, options, None)
+                    .map_err(ImgDescError::Validation)?;
+                imgd.container.as_words().to_vec()
+            } else if first.container.header.tag == proto::imgdesc::ImageDescriptorContainer::TAG {
+                let (imgd_bytes, _) = stream_validate_standalone_imgc(aligned, options)
+                    .map_err(ImgDescError::Validation)?;
+                bytes_to_words(&imgd_bytes)?
+            } else {
+                return Err(ImgDescError::Tlv(
+                    "Expected 'IMGD' or 'IMGC' root container".to_string(),
+                ));
+            };
+
+            let imgd_data = TlvData::overlay(&tlv_words);
+            let imgd_item = imgd_data
+                .iter::<proto::imgdesc::ImageDescriptor>()
+                .next()
+                .ok_or_else(|| {
+                    ImgDescError::Tlv("Validated IMGD is missing root header".to_string())
+                })?;
+            let raw_imgd = tlv_words.as_bytes();
+            let imgd_digest = sha256(raw_imgd);
+            let imgd_sha384 = sha384(raw_imgd).map_err(|_| crate::bssl::BsslBackendError)?;
+            let descriptor_offset = imgd_item.data.descriptor_offset;
+            let vers = imgd_item.version().ok_or_else(|| {
+                ImgDescError::Tlv("IMGD is missing PayloadVersion (VERS)".to_string())
+            })?;
+            let image_domain = vers.data.image_domain;
+
+            Ok(Self {
+                tlv_words,
+                imgd_digest,
+                imgd_sha384,
+                descriptor_offset,
+                image_domain,
+            })
+        })
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> ImgDescResult<Self> {
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Raw `IMGD` TLV 32-bit words (guaranteed 4-byte aligned).
+    pub fn as_words(&self) -> &[u32] {
+        &self.tlv_words
+    }
+
+    /// Raw `IMGD` TLV bytes (including its 8-byte `TlvHeader`).
+    pub fn as_bytes(&self) -> &[u8] {
+        self.tlv_words.as_bytes()
+    }
+
+    /// Precomputed 32-byte `SHA-256(IMGD)` digest used for `KROT.IDDG` (`Sha2_256`).
+    pub fn imgd_digest(&self) -> &[u8; 32] {
+        &self.imgd_digest
+    }
+
+    /// Precomputed 48-byte `SHA-384(IMGD)` digest used for ECDSA P-384 signing and `KROT.IDDG` (`Sha2_384`).
+    pub fn imgd_sha384(&self) -> &[u8; 48] {
+        &self.imgd_sha384
+    }
+
+    /// Computes the 64-byte FIPS 204 Pure ML-DSA-44 message representative `mu` over the
+    /// raw `IMGD` TLV container bytes (`self.as_bytes()`).
+    pub fn mldsa44_mu(
+        &self,
+        mldsa_public_key: &[u8; MLDSA44_PUBLIC_KEY_LEN],
+    ) -> ImgDescResult<[u8; MLDSA44_MU_BYTES]> {
+        let mut mu = [0u8; MLDSA44_MU_BYTES];
+        compute_mldsa44_mu(mldsa_public_key, self.as_bytes(), &mut mu)
+            .map_err(|_| crate::bssl::BsslBackendError)?;
+        Ok(mu)
+    }
+
+    pub fn descriptor_offset(&self) -> u32 {
+        self.descriptor_offset
+    }
+
+    pub fn image_domain(&self) -> proto::imgdesc::ImageDomain {
+        self.image_domain
+    }
+
+    /// Default `KeyDomain` matching `VERS.image_domain` (`PROD -> PayloadProd`, `DEV -> PayloadDev`, `TEST -> PayloadTest`).
+    pub fn default_key_domain(&self) -> ImgDescResult<crypto_rust_proto::KeyDomain> {
+        match self.image_domain {
+            proto::imgdesc::ImageDomain::PROD => Ok(crypto_rust_proto::KeyDomain::PayloadProd),
+            proto::imgdesc::ImageDomain::DEV => Ok(crypto_rust_proto::KeyDomain::PayloadDev),
+            proto::imgdesc::ImageDomain::TEST => Ok(crypto_rust_proto::KeyDomain::PayloadTest),
+            _ => Err(ImgDescError::InvalidConfig(
+                "Unsupported ImageDomain in IMGD.VERS".to_string(),
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +635,42 @@ mod tests {
             64
         );
         assert!(parse_hash_algorithm("MD5").is_err());
+    }
+
+    #[test]
+    fn test_unsigned_imgdesc_from_bytes_and_unaligned_load() {
+        use alloc::vec;
+        use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
+        use openprot_tlv::TlvBuilder;
+
+        let mut buf = vec![0u32; 256];
+        let (imgd_data, mut imgd) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut buf).unwrap();
+        imgd_data.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd_data.descriptor_offset = 0x0001_0000;
+        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
+        vers.security_version = 2;
+        vers.image_vendor.name = *b"GOOGLE\0\0";
+        vers.image_family.name = *b"TESTFAM\0";
+        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
+        let reg = imgd.add::<proto::imgdesc::Region>().unwrap();
+        reg.name = *b"IMGDESC\0";
+        reg.offset = 0x0001_0000;
+        reg.size = 0x0001_0000;
+        reg.version = 1;
+        reg.flags = proto::imgdesc::RegionFlags::new().with_write_protect(true);
+        let raw_imgd = imgd.finish().into_bytes(&buf).unwrap().to_vec();
+
+        // Unaligned 1-byte-shifted input slice must parse cleanly via with_aligned_tlv_bytes.
+        let mut unaligned_imgd = vec![0xA5u8];
+        unaligned_imgd.extend_from_slice(&raw_imgd);
+        let unsigned = UnsignedImgDesc::from_bytes(&unaligned_imgd[1..]).unwrap();
+        assert_eq!(unsigned.imgd_digest(), &sha256(&raw_imgd));
+        assert_eq!(unsigned.imgd_sha384(), &sha384(&raw_imgd).unwrap());
+        assert_eq!(unsigned.descriptor_offset(), 0x0001_0000);
+        assert_eq!(
+            unsigned.default_key_domain().unwrap(),
+            crypto_rust_proto::KeyDomain::PayloadProd
+        );
     }
 }
