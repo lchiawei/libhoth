@@ -20,12 +20,15 @@ rust_library(
     name = "imgdesc",
     srcs = [
         "lib.rs",
+        "validator.rs",
     ],
     crate_name = "openprot_imgdesc",
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
         "//shared/openprot/proto:crypto_tlv",
+        "//shared/tlv",
+        "//third_party:zerocopy",
     ],
 )
 
@@ -34,4 +37,7 @@ rust_test(
     size = "small",
     crate = ":imgdesc",
     edition = "2024",
+    deps = [
+        "//shared/openprot/proto:imgdesc_tlv",
+    ],
 )

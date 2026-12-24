@@ -17,7 +17,18 @@
 
 #![no_std]
 
+pub mod validator;
+
 use crypto_tlv::KeyDomain;
+
+pub use validator::MAX_UNKNOWN_CHILDREN;
+pub use validator::cast_exact_leaf;
+pub use validator::check_header_allow_padding;
+pub use validator::check_header_no_padding;
+pub use validator::extract_ascii_name;
+pub use validator::for_each_child_exact;
+pub use validator::parse_single_root;
+pub use validator::parse_single_root_words;
 
 /// Fixed 16-byte identifier for a primary `ImageDescriptor` (`"ImageDescriptor\0"`).
 pub const IMG_DESCRIPTOR_MAGIC: &[u8; 16] = b"ImageDescriptor\0";
@@ -314,6 +325,11 @@ impl core::error::Error for ValidationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imgdesc_tlv::Region;
+    use openprot_tlv::TlvAny;
+    use openprot_tlv::TlvData;
+    use openprot_tlv::TlvObject;
+    use zerocopy::IntoBytes;
 
     #[test]
     fn test_validation_options_and_error_display() {
@@ -385,6 +401,81 @@ mod tests {
         check_error_trait(
             &ValidationError::InvalidTargetWatchdog,
             "invalid target watchdog configuration",
+        );
+    }
+
+    #[test]
+    fn test_tlv_framing_and_truncation_attacks() {
+        // 1. Truncated header (< 2 words):
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC")].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 2. Zero-length TLV (word_len == 0):
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC"), 0].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 3. Buffer overflow jump (word_len exceeds buffer):
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC"), 10, 0].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 3b. Unparsed trailing words after root container:
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"IMGC"), 1, 0, 0xDEAD_BEEF].as_bytes()).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+        // 3c. Word-aligned entry point parses valid single root:
+        let valid_root = [u32::from_le_bytes(*b"UNKN"), 1, 0x1234_5678];
+        let parsed = parse_single_root_words(&valid_root).unwrap();
+        assert_eq!(parsed.container.header.tag, u32::from_le_bytes(*b"UNKN"));
+        assert_eq!(for_each_child_exact(&valid_root, |_| Ok(())), Ok(1));
+        assert_eq!(
+            for_each_child_exact(&[u32::from_le_bytes(*b"UNKN"), 2, 0], |_| Ok(())),
+            Err(ValidationError::MalformedTlvStream)
+        );
+        // 4. Non-zero reserved byte or invalid flags:
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"UNKN"), 0x0001_0001, 0].as_bytes()).err(),
+            Some(ValidationError::NonZeroReservedOrFlags)
+        );
+        assert_eq!(
+            parse_single_root([u32::from_le_bytes(*b"UNKN"), 0x0400_0001, 0].as_bytes()).err(),
+            Some(ValidationError::NonZeroReservedOrFlags)
+        );
+        // 5. Known fixed leaf (REGN) with wrong word_len (9 instead of 7):
+        let bad_regn_words = [Region::TAG, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let bad_regn_any = TlvData::overlay(&bad_regn_words)
+            .iter::<TlvAny>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            cast_exact_leaf::<Region>(&bad_regn_any).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+    }
+
+    #[test]
+    fn test_ascii_string_and_null_terminator_bounds() {
+        // Completely filled 8-byte string without zero-padding is valid and bounded to 8 bytes:
+        assert_eq!(extract_ascii_name(b"BOOTLOAD").unwrap(), "BOOTLOAD");
+        // Properly zero-padded string:
+        assert_eq!(extract_ascii_name(b"BIOS\0\0\0\0").unwrap(), "BIOS");
+        // Non-zero bytes after NUL terminator is rejected:
+        assert_eq!(
+            extract_ascii_name(b"BIOS\0ABC"),
+            Err(ValidationError::InvalidAsciiString)
+        );
+        // Non-ASCII byte is rejected:
+        assert_eq!(
+            extract_ascii_name(&[b'A', 0xFF, 0, 0, 0, 0, 0, 0]),
+            Err(ValidationError::InvalidAsciiString)
+        );
+        // Empty string is rejected:
+        assert_eq!(
+            extract_ascii_name(&[0u8; 8]),
+            Err(ValidationError::InvalidAsciiString)
         );
     }
 }
