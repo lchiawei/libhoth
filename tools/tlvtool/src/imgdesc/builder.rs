@@ -38,6 +38,7 @@ use crate::crypto::sha384;
 use crate::crypto::to_hex;
 use crate::imgdesc::ImgDescError;
 use crate::imgdesc::ImgDescResult;
+use crate::imgdesc::composer::compose_flash_image;
 use crate::imgdesc::composer::read_region_bytes;
 use crate::imgdesc::config::ImgDescConfig;
 use crate::imgdesc::config::MeasurementConfig;
@@ -45,6 +46,7 @@ use crate::imgdesc::config::PublicKeyConfig;
 use crate::imgdesc::config::RegionConfig;
 use crate::imgdesc::config::SignatureContainerConfig;
 use crate::imgdesc::config::SignatureDataConfig;
+use crate::imgdesc::config::parse_image_domain;
 use crate::imgdesc::config::parse_key_domain;
 use crate::imgdesc::verifier::HostCrypto;
 use crate::imgdesc::verifier::stream_validate_standalone_imgc;
@@ -57,6 +59,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use openprot_imgdesc::DescriptorSigner;
 use openprot_imgdesc::HashAlgorithm;
+use openprot_imgdesc::IMG_DESCRIPTOR_MAGIC;
+use openprot_imgdesc::SUB_IMG_DESCRIPTOR_MAGIC;
 use openprot_imgdesc::ValidationOptions;
 use openprot_imgdesc::parse_and_validate_sigc;
 use openprot_imgdesc::parse_single_root;
@@ -71,6 +75,7 @@ use openprot_tlv::TlvQuery;
 use proto::imgdesc::ImageDescriptorContainerExt;
 use proto::imgdesc::ImageDescriptorExt;
 use std::path::Path;
+use std::path::PathBuf;
 use zerocopy::IntoBytes;
 
 /// Maximum total `IMGC` container size representable by a 16-bit TLV `word_len`
@@ -1143,6 +1148,41 @@ impl SignedImgDescBuilder {
     }
 }
 
+/// Validates and encodes a fixed 8-byte ASCII identifier (`image_vendor`, `image_family`, `Region.name`).
+fn validate_ascii_name_8(field: &str, s: &str) -> ImgDescResult<String> {
+    if s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ImgDescError::InvalidConfig(format!(
+            "{field} must be 1..=8 graphic ASCII characters: '{s}'"
+        )));
+    }
+    let mut padded = String::from(s);
+    padded.push_str(&"\0".repeat(8 - s.len()));
+    Ok(padded)
+}
+
+/// Validates and NUL-pads the 16-byte `IMGD.identifier` (`"ImageDescriptor\0"` or `"SubImgDescriptor"`).
+fn identifier_16(s: &str) -> ImgDescResult<String> {
+    if !s.is_ascii() {
+        return Err(ImgDescError::InvalidConfig(format!(
+            "identifier must be ASCII (got '{s}')"
+        )));
+    }
+    if s.len() > 16 {
+        return Err(ImgDescError::InvalidConfig(format!(
+            "identifier exceeds 16 bytes (got {} bytes)",
+            s.len()
+        )));
+    }
+    let mut padded = String::from(s);
+    padded.push_str(&"\0".repeat(16 - s.len()));
+    if padded.as_bytes() != IMG_DESCRIPTOR_MAGIC && padded.as_bytes() != SUB_IMG_DESCRIPTOR_MAGIC {
+        return Err(ImgDescError::InvalidConfig(format!(
+            "identifier must be 'ImageDescriptor' or 'SubImgDescriptor' (got '{s}')"
+        )));
+    }
+    Ok(padded)
+}
+
 fn hash_measurement_group(
     group_regions: &[&RegionConfig],
     alg: HashAlgorithm,
@@ -1316,6 +1356,279 @@ impl PreparedImgDesc {
         };
         sb.add_signature_with_signer(signer)?
             .build_with_options(options)
+    }
+}
+
+struct PreparedLayout {
+    ident_padded: String,
+    vendor_padded: String,
+    family_padded: String,
+    domain_proto: imgdesc_rust_proto::ImageDomain,
+    region_names: Vec<String>,
+}
+
+/// Builder that compiles an [`ImgDescConfig`] (`.json`) into an [`UnsignedImgDesc`]
+/// (and optional composed flash image).
+pub struct ImgDescBuilder {
+    config: ImgDescConfig,
+    base_dir: Option<PathBuf>,
+}
+
+impl ImgDescBuilder {
+    pub fn from_config(config: ImgDescConfig, base_dir: Option<PathBuf>) -> Self {
+        Self { config, base_dir }
+    }
+
+    pub fn from_json_str(json_str: &str, base_dir: Option<PathBuf>) -> ImgDescResult<Self> {
+        let config: ImgDescConfig = serde_json::from_str(json_str).map_err(|e| {
+            ImgDescError::InvalidConfig(format!("Failed to parse ImageDescriptor JSON config: {e}"))
+        })?;
+        Ok(Self::from_config(config, base_dir))
+    }
+
+    /// Loads an `ImgDescBuilder` from a JSON configuration file.
+    pub fn from_file(path: impl AsRef<Path>) -> ImgDescResult<Self> {
+        let p = path.as_ref();
+        let base_dir = p.parent().map(Path::to_path_buf);
+        let content = std::fs::read_to_string(p)?;
+        Self::from_json_str(&content, base_dir)
+    }
+
+    /// Pre-validates alignments, version fields, watchdog settings, and region layout before
+    /// allocating a potentially large flash image buffer in `compose_flash_image`.
+    fn prevalidate_layout(&self) -> ImgDescResult<PreparedLayout> {
+        let precheck_opts = self.config.validation_options();
+        if !precheck_opts.has_valid_alignments() {
+            return Err(ImgDescError::InvalidConfig(
+                "Configured descriptor, region, and write_protect alignments must be powers of two >= 4 bytes"
+                    .to_string(),
+            ));
+        }
+
+        let ident_padded = identifier_16(&self.config.identifier)?;
+        let is_sub = ident_padded.as_bytes() == SUB_IMG_DESCRIPTOR_MAGIC;
+        let desc_align = if is_sub {
+            4u32
+        } else {
+            precheck_opts.descriptor_alignment
+        };
+        if !self.config.descriptor_offset.0.is_multiple_of(desc_align) {
+            return Err(ImgDescError::InvalidConfig(format!(
+                "descriptor_offset (0x{:08x}) is not aligned to 0x{desc_align:x} bytes",
+                self.config.descriptor_offset.0
+            )));
+        }
+        let vendor_padded =
+            validate_ascii_name_8("Image Vendor", &self.config.version.image_vendor)?;
+        let family_padded =
+            validate_ascii_name_8("Image Family", &self.config.version.image_family)?;
+        let domain_proto = parse_image_domain(&self.config.version.image_domain)?;
+        if let Some(iver_str) = &self.config.version.image_version
+            && (iver_str.is_empty() || !iver_str.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+        {
+            return Err(ImgDescError::InvalidConfig(
+                "image_version must be non-empty printable ASCII".to_string(),
+            ));
+        }
+        if let Some(tw) = &self.config.target_watchdog {
+            tw.validate()?;
+        }
+
+        let mut region_names = Vec::with_capacity(self.config.regions.len());
+        let mut region_spans: Vec<(u32, u32)> = Vec::with_capacity(self.config.regions.len());
+        let mut found_desc_region = false;
+        let reg_align = precheck_opts.region_alignment;
+        let wp_align = precheck_opts.write_protect_alignment;
+        for (idx, reg) in self.config.regions.iter().enumerate() {
+            region_names.push(validate_ascii_name_8("Region Name", &reg.name)?);
+            if reg.size.0 == 0 {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Region #{idx} ('{}') has zero size",
+                    reg.name
+                )));
+            }
+            let end = reg.offset.0.checked_add(reg.size.0).ok_or_else(|| {
+                ImgDescError::InvalidConfig(format!(
+                    "Region #{idx} ('{}') offset (0x{:08x}) + size (0x{:08x}) overflows u32",
+                    reg.name, reg.offset.0, reg.size.0
+                ))
+            })?;
+            if !reg.offset.0.is_multiple_of(reg_align) || !reg.size.0.is_multiple_of(reg_align) {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Region #{idx} ('{}') offset/size must be aligned to 0x{reg_align:x} bytes",
+                    reg.name
+                )));
+            }
+            if reg.flags.write_protect
+                && (!reg.offset.0.is_multiple_of(wp_align) || !reg.size.0.is_multiple_of(wp_align))
+            {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Write-protected region #{idx} ('{}') offset/size must be aligned to 0x{wp_align:x} bytes",
+                    reg.name
+                )));
+            }
+            if reg.flags.persistent && reg.flags.measure {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Region #{idx} ('{}') cannot set both persistent and measure",
+                    reg.name
+                )));
+            }
+            if reg.flags.measure_deferred && !reg.flags.measure {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Region #{idx} ('{}') sets measure_deferred without measure",
+                    reg.name
+                )));
+            }
+            if !reg.flags.measure && reg.measurement_group != 0 {
+                return Err(ImgDescError::InvalidConfig(format!(
+                    "Unmeasured region #{idx} ('{}') must have measurement_group == 0",
+                    reg.name
+                )));
+            }
+            for (prev_idx, &(prev_start, prev_end)) in region_spans.iter().enumerate() {
+                if reg.offset.0 < prev_end && prev_start < end {
+                    return Err(ImgDescError::InvalidConfig(format!(
+                        "Region #{idx} ('{}') overlaps region #{prev_idx}",
+                        reg.name
+                    )));
+                }
+            }
+            if !reg.flags.measure
+                && !reg.flags.persistent
+                && reg.offset.0 <= self.config.descriptor_offset.0
+                && self.config.descriptor_offset.0 < end
+            {
+                found_desc_region = true;
+            }
+            region_spans.push((reg.offset.0, end));
+        }
+        if !found_desc_region {
+            return Err(ImgDescError::InvalidConfig(format!(
+                "descriptor_offset (0x{:08x}) does not fall inside any unmeasured non-persistent region",
+                self.config.descriptor_offset.0
+            )));
+        }
+
+        Ok(PreparedLayout {
+            ident_padded,
+            vendor_padded,
+            family_padded,
+            domain_proto,
+            region_names,
+        })
+    }
+
+    fn build_imgd_proto(
+        &self,
+        layout: &PreparedLayout,
+        composed_image: Option<&[u8]>,
+    ) -> ImgDescResult<imgdesc_rust_proto::ImageDescriptor> {
+        let ts_lo = (self.config.version.image_timestamp & 0xFFFF_FFFF) as u32;
+        let ts_hi = (self.config.version.image_timestamp >> 32) as u32;
+
+        let mut vers_proto = protobuf::proto!(imgdesc_rust_proto::PayloadVersion {
+            security_version: self.config.version.security_version,
+            image_vendor: identity_rust_proto::ImageVendor {
+                name: layout.vendor_padded.as_str(),
+            },
+            image_family: identity_rust_proto::ImageFamily {
+                name: layout.family_padded.as_str(),
+            },
+            image_domain: layout.domain_proto,
+            image_timestamp: imgdesc_rust_proto::Timestamp {
+                lo: ts_lo,
+                hi: ts_hi,
+            },
+        });
+        if let Some(iver_str) = &self.config.version.image_version {
+            vers_proto.set_image_version(protobuf::proto!(imgdesc_rust_proto::ImageVersion {
+                version: iver_str.as_bytes().to_vec(),
+            }));
+        }
+
+        let region_protos: Vec<_> = self
+            .config
+            .regions
+            .iter()
+            .zip(&layout.region_names)
+            .map(|(reg, name)| {
+                protobuf::proto!(imgdesc_rust_proto::Region {
+                    name: name.as_str(),
+                    offset: reg.offset.0,
+                    size: reg.size.0,
+                    measurement_group: reg.measurement_group,
+                    version: reg.version,
+                    flags: imgdesc_rust_proto::RegionFlags {
+                        measure: reg.flags.measure,
+                        measure_deferred: reg.flags.measure_deferred,
+                        write_protect: reg.flags.write_protect,
+                        persistent: reg.flags.persistent,
+                        mailbox: reg.flags.mailbox,
+                        rot_private: reg.flags.rot_private,
+                        subregion: reg.flags.subregion,
+                    },
+                })
+            })
+            .collect();
+
+        let meas_protos =
+            build_measurement_protos(&self.config, self.base_dir.as_deref(), composed_image)?;
+        let mut pkey_protos = Vec::with_capacity(self.config.public_keys.len());
+        for pk_cfg in &self.config.public_keys {
+            pkey_protos.push(build_public_key_proto(pk_cfg)?);
+        }
+
+        Ok(protobuf::proto!(imgdesc_rust_proto::ImageDescriptor {
+            identifier: layout.ident_padded.as_str(),
+            descriptor_offset: self.config.descriptor_offset.0,
+            version: vers_proto,
+            region: region_protos.into_iter(),
+            measurement: meas_protos.into_iter(),
+            public_key: pkey_protos.into_iter(),
+        }))
+    }
+
+    /// Builds the unsigned `IMGD` (and optional composed flash image) from `self.config`.
+    pub fn prepare(
+        self,
+        base_image: Option<&[u8]>,
+        want_composed_image: bool,
+    ) -> ImgDescResult<PreparedImgDesc> {
+        let layout = self.prevalidate_layout()?;
+
+        let has_region_files = self.config.regions.iter().any(|r| r.file.is_some());
+        let composed_image = if want_composed_image || base_image.is_some() || has_region_files {
+            Some(compose_flash_image(
+                &self.config,
+                self.base_dir.as_deref(),
+                base_image,
+            )?)
+        } else {
+            None
+        };
+
+        let imgd_proto = self.build_imgd_proto(&layout, composed_image.as_deref())?;
+        let tlv_words = openprot_tlv_proto_conv::message_to_tlv(
+            imgdesc_descriptor::descriptor_set(),
+            &imgd_proto,
+        )
+        .map_err(|e| {
+            ImgDescError::Protobuf(format!(
+                "Failed to convert ImageDescriptor protobuf to TLV wire format: {e}"
+            ))
+        })?;
+
+        let opts = self
+            .config
+            .validation_options_for_image(composed_image.as_deref())?;
+        let unsigned = UnsignedImgDesc::from_bytes_with_options(tlv_words.as_bytes(), &opts)?;
+
+        Ok(PreparedImgDesc {
+            config: self.config,
+            unsigned,
+            prebuilt_signed: None,
+            composed_image,
+        })
     }
 }
 
@@ -1670,25 +1983,30 @@ mod tests {
     }
 
     #[test]
-    fn test_signed_builder_requires_explicit_sub_img_opt_in() {
-        use openprot_imgdesc::SUB_IMG_DESCRIPTOR_MAGIC;
-        let mut buf = vec![0u32; 256];
-        let (imgd_data, mut imgd) =
-            TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut buf).unwrap();
-        imgd_data.identifier = *SUB_IMG_DESCRIPTOR_MAGIC;
-        imgd_data.descriptor_offset = 0x0000_1004;
-        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
-        vers.security_version = 1;
-        vers.image_vendor.name = *b"GOOGLE\0\0";
-        vers.image_family.name = *b"SUBFAM\0\0";
-        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
-        let reg = imgd.add::<proto::imgdesc::Region>().unwrap();
-        reg.name = *b"SUB_DESC";
-        reg.offset = 0x0000_1000;
-        reg.size = 0x0000_2000;
-        reg.version = 1;
-        let raw_sub = imgd.finish().into_bytes(&buf).unwrap().to_vec();
-        let unsigned = UnsignedImgDesc::from_bytes(&raw_sub).unwrap();
+    fn test_signed_builder_requires_explicit_sub_img_opt_in_and_rejects_zero_watchdog() {
+        let sub_json = r#"{
+            "identifier": "SubImgDescriptor",
+            "descriptor_offset": "0x00001004",
+            "flash_size": "0x00003000",
+            "version": {
+                "security_version": 1,
+                "image_vendor": "GOOGLE",
+                "image_family": "SUBFAM",
+                "image_domain": "PROD"
+            },
+            "regions": [
+                {
+                    "name": "SUB_DESC",
+                    "offset": "0x00001000",
+                    "size": "0x00002000",
+                    "flags": {}
+                }
+            ]
+        }"#;
+        let prep = ImgDescBuilder::from_json_str(sub_json, None)
+            .unwrap()
+            .prepare(None, false)
+            .unwrap();
         let signer = LocalSoftwareSigner::from_key_bytes(
             crypto_rust_proto::KeyDomain::PayloadProd,
             None,
@@ -1696,20 +2014,53 @@ mod tests {
         )
         .unwrap();
 
+        // Default SignedImgDescBuilder::build() must reject SubImgDescriptor unless opted in!
         assert!(
-            SignedImgDescBuilder::new(unsigned.clone())
+            SignedImgDescBuilder::new(prep.unsigned.clone())
                 .add_signature_with_signer(&signer)
                 .unwrap()
                 .build()
                 .is_err()
         );
         assert!(
-            SignedImgDescBuilder::new(unsigned)
+            SignedImgDescBuilder::new(prep.unsigned)
                 .allow_sub_image_descriptor(true)
                 .add_signature_with_signer(&signer)
                 .unwrap()
                 .build()
                 .is_ok()
+        );
+
+        // TargetWatchdogConfig with watchdog_timeout_seconds == 0 must fail prepare().
+        let bad_twch_json = r#"{
+            "descriptor_offset": "0x00010000",
+            "flash_size": "0x00020000",
+            "version": {
+                "security_version": 1,
+                "image_vendor": "GOOGLE",
+                "image_family": "TESTFAM",
+                "image_domain": "PROD"
+            },
+            "regions": [
+                {
+                    "name": "IMGDESC",
+                    "offset": "0x00010000",
+                    "size": "0x00010000",
+                    "flags": { "write_protect": true }
+                }
+            ],
+            "target_watchdog": {
+                "initial_delay_seconds": 0,
+                "watchdog_timeout_seconds": 0,
+                "hold_in_reset_microseconds": 1000,
+                "disarm_after_seconds": 0
+            }
+        }"#;
+        assert!(
+            ImgDescBuilder::from_json_str(bad_twch_json, None)
+                .unwrap()
+                .prepare(None, false)
+                .is_err()
         );
     }
 

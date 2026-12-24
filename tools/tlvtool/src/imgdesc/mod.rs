@@ -19,6 +19,7 @@ pub(crate) mod composer;
 pub(crate) mod config;
 pub(crate) mod verifier;
 
+pub use builder::ImgDescBuilder;
 pub use builder::ImgDescSignAlg;
 pub use builder::LocalSoftwareSigner;
 pub use builder::PreparedImgDesc;
