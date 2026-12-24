@@ -15,7 +15,10 @@
 //! `#![no_std]`, zero-allocation structural and layout validator for
 //! `ImageDescriptorContainer` (`IMGC`) and `ImageDescriptor` (`IMGD`).
 
+use crate::IMG_DESCRIPTOR_MAGIC;
+use crate::SUB_IMG_DESCRIPTOR_MAGIC;
 use crate::ValidationError;
+use crate::ValidationOptions;
 use crypto_tlv::HybridP256MlDsa44PublicMaterial;
 use crypto_tlv::HybridP256MlDsa44Signature;
 use crypto_tlv::HybridP256SlhDsaPublicMaterial;
@@ -24,6 +27,7 @@ use crypto_tlv::HybridP384MlDsa44PublicMaterial;
 use crypto_tlv::HybridP384MlDsa44Signature;
 use crypto_tlv::HybridP384SlhDsaPublicMaterial;
 use crypto_tlv::HybridP384SlhDsaSignature;
+use crypto_tlv::KeyDomain;
 use crypto_tlv::MlDsa44PublicMaterial;
 use crypto_tlv::MlDsa44Signature;
 use crypto_tlv::P256PublicMaterial;
@@ -49,11 +53,14 @@ use crypto_tlv::SignatureExt;
 use crypto_tlv::SignatureSignature;
 use crypto_tlv::SlhDsaPublicMaterial;
 use crypto_tlv::SlhDsaSignature;
+use imgdesc_tlv::ImageDescriptor;
 use imgdesc_tlv::ImageDomain;
 use imgdesc_tlv::ImageVersion;
 use imgdesc_tlv::ImageVersionExt;
 use imgdesc_tlv::Measurement;
 use imgdesc_tlv::PayloadVersion;
+use imgdesc_tlv::Region;
+use imgdesc_tlv::TargetWatchdog;
 use openprot_tlv::TlvAny;
 use openprot_tlv::TlvData;
 use openprot_tlv::TlvHeader;
@@ -519,4 +526,314 @@ pub fn parse_and_validate_sigc(
         .ok_or(ValidationError::MalformedSignatureContainer)?;
     validate_sigc_structure(&sigc)?;
     Ok(sigc)
+}
+
+fn imgd_child_stage(tag: u32) -> Option<u8> {
+    match tag {
+        PayloadVersion::TAG => Some(1),
+        Region::TAG => Some(2),
+        Measurement::TAG => Some(3),
+        PublicKey::TAG => Some(4),
+        TargetWatchdog::TAG => Some(5),
+        _ => None,
+    }
+}
+
+fn validate_single_region(
+    a: &Region,
+    index: usize,
+    options: &ValidationOptions,
+    desc_start: u32,
+    desc_end: u32,
+    found_descriptor_region: &mut bool,
+) -> Result<(), ValidationError> {
+    let idx = u16::try_from(index).unwrap_or(u16::MAX);
+    if options.require_ascii_names {
+        extract_ascii_name(&a.name)?;
+    }
+
+    if a.size == 0 {
+        return Err(ValidationError::RegionOutOfBounds { index: idx });
+    }
+    if !a.offset.is_multiple_of(options.region_alignment)
+        || !a.size.is_multiple_of(options.region_alignment)
+    {
+        return Err(ValidationError::UnalignedRegion { index: idx });
+    }
+    if a.flags.write_protect()
+        && (!a.offset.is_multiple_of(options.write_protect_alignment)
+            || !a.size.is_multiple_of(options.write_protect_alignment))
+    {
+        return Err(ValidationError::UnalignedRegion { index: idx });
+    }
+    let a_end = a
+        .offset
+        .checked_add(a.size)
+        .ok_or(ValidationError::RegionOutOfBounds { index: idx })?;
+    if options.flash_size.is_some_and(|limit| a_end > limit) {
+        return Err(ValidationError::RegionOutOfBounds { index: idx });
+    }
+    if (a.flags.into_bits() >> 7) != 0 {
+        return Err(ValidationError::NonZeroReservedOrFlags);
+    }
+    if a.flags.measure_deferred() && !a.flags.measure() {
+        return Err(ValidationError::DeferredWithoutMeasure { index: idx });
+    }
+    if a.flags.persistent() && a.flags.measure() {
+        return Err(ValidationError::PersistentRegionCannotBeMeasured { index: idx });
+    }
+    if !a.flags.measure() && a.measurement_group != 0 {
+        return Err(ValidationError::UnmeasuredRegionHasNonZeroGroup { index: idx });
+    }
+
+    if a.offset < desc_end && desc_start < a_end && a.flags.persistent() {
+        return Err(ValidationError::DescriptorRegionMissingOrInvalid);
+    }
+    if a.offset <= desc_start && desc_end <= a_end {
+        if a.flags.measure() || a.flags.persistent() {
+            return Err(ValidationError::DescriptorRegionMissingOrInvalid);
+        }
+        *found_descriptor_region = true;
+    }
+    Ok(())
+}
+
+fn validate_imgd_children(
+    imgd: &TlvItem<'_, ImageDescriptor>,
+    options: &ValidationOptions,
+    desc_start: u32,
+    desc_end: u32,
+) -> Result<(), ValidationError> {
+    let mut stage = 0u8;
+    let mut seen_unknown_since_stage = false;
+    let mut vers_count = 0usize;
+    let mut region_count = 0usize;
+    let mut twch_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut found_descriptor_region = false;
+
+    for_each_child_exact(imgd.extra, |child| {
+        let tag = child.container.header.tag;
+        if let Some(next_stage) = imgd_child_stage(tag) {
+            if next_stage < stage || (next_stage == stage && seen_unknown_since_stage) {
+                return Err(ValidationError::OutOfOrderOrInterleavedSubTlv);
+            }
+            stage = next_stage;
+            seen_unknown_since_stage = false;
+        } else {
+            if stage == 0 {
+                return Err(ValidationError::OutOfOrderOrInterleavedSubTlv);
+            }
+            seen_unknown_since_stage = true;
+        }
+
+        match tag {
+            PayloadVersion::TAG => {
+                vers_count = vers_count
+                    .checked_add(1)
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                if vers_count > 1 {
+                    return Err(ValidationError::DuplicateVersion);
+                }
+                let vers = child
+                    .cast::<PayloadVersion>()
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                validate_vers_item_with_options(&vers, options.require_ascii_names)?;
+            }
+            Region::TAG => {
+                let idx = region_count;
+                region_count = region_count
+                    .checked_add(1)
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                check_header_allow_padding(
+                    &child.container.header,
+                    &child.container.payload,
+                    false,
+                )?;
+                let reg = child
+                    .cast::<Region>()
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                if reg.extra.is_empty() && child.container.header.flags.padding_bytes() != 0 {
+                    return Err(ValidationError::NonZeroReservedOrFlags);
+                }
+                validate_single_region(
+                    reg.data,
+                    idx,
+                    options,
+                    desc_start,
+                    desc_end,
+                    &mut found_descriptor_region,
+                )?;
+            }
+            Measurement::TAG => {
+                let meas = child
+                    .cast::<Measurement>()
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                validate_meas_item(&meas)?;
+            }
+            PublicKey::TAG => {
+                let pkey = child
+                    .cast::<PublicKey>()
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                validate_pkey_item(&pkey)?;
+                if pkey.data.key_domain == KeyDomain::UNSPECIFIED {
+                    return Err(ValidationError::InvalidEmbeddedPublicKey);
+                }
+            }
+            TargetWatchdog::TAG => {
+                twch_count = twch_count
+                    .checked_add(1)
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                if twch_count > 1 {
+                    return Err(ValidationError::MalformedTlvStream);
+                }
+                check_header_allow_padding(
+                    &child.container.header,
+                    &child.container.payload,
+                    false,
+                )?;
+                let twch = child
+                    .cast::<TargetWatchdog>()
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                if twch.extra.is_empty() && child.container.header.flags.padding_bytes() != 0 {
+                    return Err(ValidationError::NonZeroReservedOrFlags);
+                }
+                if twch.data.watchdog_timeout_seconds == 0 {
+                    return Err(ValidationError::InvalidTargetWatchdog);
+                }
+            }
+            _ => {
+                unknown_count = unknown_count
+                    .checked_add(1)
+                    .ok_or(ValidationError::MalformedTlvStream)?;
+                if unknown_count > MAX_UNKNOWN_CHILDREN {
+                    return Err(ValidationError::MalformedTlvStream);
+                }
+                check_header_allow_padding(
+                    &child.container.header,
+                    &child.container.payload,
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+
+    if vers_count == 0 {
+        return Err(ValidationError::MissingVersion);
+    }
+    if region_count == 0 {
+        return Err(ValidationError::MissingRegions);
+    }
+    if !found_descriptor_region {
+        return Err(ValidationError::DescriptorRegionMissingOrInvalid);
+    }
+    Ok(())
+}
+
+/// Validates an `ImageDescriptor` (`IMGD`) item using default [`ValidationOptions`].
+pub fn validate_imgd_structure(
+    imgd: &TlvItem<'_, ImageDescriptor>,
+    expected_descriptor_offset: Option<u32>,
+    flash_size: Option<u32>,
+    imgc_total_len: Option<u32>,
+) -> Result<(), ValidationError> {
+    let options = ValidationOptions::default().with_offsets(expected_descriptor_offset, flash_size);
+    validate_imgd_structure_with_options(imgd, &options, imgc_total_len)
+}
+
+/// Validates an `ImageDescriptor` (`IMGD`) item against `options` and all framing and layout invariants.
+pub fn validate_imgd_structure_with_options(
+    imgd: &TlvItem<'_, ImageDescriptor>,
+    options: &ValidationOptions,
+    imgc_total_len: Option<u32>,
+) -> Result<(), ValidationError> {
+    check_header_no_padding(&imgd.container.header)?;
+    if !options.has_valid_alignments() {
+        return Err(ValidationError::InvalidValidationOptions);
+    }
+    if let Some(max_bytes) = options.max_imgd_bytes
+        && imgd.container.as_bytes().len() > max_bytes
+    {
+        return Err(ValidationError::DescriptorTooLarge);
+    }
+
+    let is_primary = &imgd.data.identifier == IMG_DESCRIPTOR_MAGIC;
+    let is_sub = &imgd.data.identifier == SUB_IMG_DESCRIPTOR_MAGIC;
+    if !(is_primary || (options.allow_sub_image_descriptor && is_sub)) {
+        return Err(ValidationError::InvalidIdentifier);
+    }
+
+    if !imgd.data.descriptor_offset.is_multiple_of(4) {
+        return Err(ValidationError::DescriptorRegionMissingOrInvalid);
+    }
+    if is_primary
+        && !imgd
+            .data
+            .descriptor_offset
+            .is_multiple_of(options.descriptor_alignment)
+    {
+        return Err(ValidationError::DescriptorRegionMissingOrInvalid);
+    }
+    if let Some(expected) = options.expected_descriptor_offset
+        && imgd.data.descriptor_offset != expected
+    {
+        return Err(ValidationError::DescriptorOffsetMismatch {
+            actual: imgd.data.descriptor_offset,
+        });
+    }
+
+    let desc_start = imgd.data.descriptor_offset;
+    let min_imgc_len = imgd
+        .container
+        .as_bytes()
+        .len()
+        .checked_add(8)
+        .ok_or(ValidationError::MalformedTlvStream)?;
+    let desc_len = match imgc_total_len {
+        Some(len) => {
+            let len_usize =
+                usize::try_from(len).map_err(|_| ValidationError::MalformedTlvStream)?;
+            if len_usize < min_imgc_len {
+                return Err(ValidationError::MalformedTlvStream);
+            }
+            len
+        }
+        None => u32::try_from(imgd.container.as_bytes().len())
+            .map_err(|_| ValidationError::MalformedTlvStream)?,
+    };
+    let desc_end = desc_start
+        .checked_add(desc_len)
+        .ok_or(ValidationError::DescriptorRegionMissingOrInvalid)?;
+
+    validate_imgd_children(imgd, options, desc_start, desc_end)?;
+    Ok(())
+}
+
+/// Parses and validates a raw byte buffer as an unsigned `ImageDescriptor` (`IMGD`) using default [`ValidationOptions`].
+pub fn parse_and_validate_imgd(
+    bytes: &[u8],
+    expected_descriptor_offset: Option<u32>,
+    flash_size: Option<u32>,
+    imgc_total_len: Option<u32>,
+) -> Result<TlvItem<'_, ImageDescriptor>, ValidationError> {
+    let options = ValidationOptions::default().with_offsets(expected_descriptor_offset, flash_size);
+    parse_and_validate_imgd_with_options(bytes, &options, imgc_total_len)
+}
+
+/// Parses and validates a raw byte buffer as an unsigned `ImageDescriptor` (`IMGD`) against `options`.
+pub fn parse_and_validate_imgd_with_options<'a>(
+    bytes: &'a [u8],
+    options: &ValidationOptions,
+    imgc_total_len: Option<u32>,
+) -> Result<TlvItem<'a, ImageDescriptor>, ValidationError> {
+    let first = parse_single_root(bytes)?;
+    if first.container.header.tag != ImageDescriptor::TAG {
+        return Err(ValidationError::MissingImageDescriptor);
+    }
+    let imgd = first
+        .cast::<ImageDescriptor>()
+        .ok_or(ValidationError::MalformedTlvStream)?;
+    validate_imgd_structure_with_options(&imgd, options, imgc_total_len)?;
+    Ok(imgd)
 }

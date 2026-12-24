@@ -38,4 +38,7 @@ rust_test(
     size = "small",
     crate = ":imgdesc",
     edition = "2024",
+    deps = [
+        "//shared/openprot/proto:identity_tlv",
+    ],
 )

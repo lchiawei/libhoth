@@ -27,9 +27,13 @@ pub use validator::check_header_allow_padding;
 pub use validator::check_header_no_padding;
 pub use validator::extract_ascii_name;
 pub use validator::for_each_child_exact;
+pub use validator::parse_and_validate_imgd;
+pub use validator::parse_and_validate_imgd_with_options;
 pub use validator::parse_and_validate_sigc;
 pub use validator::parse_single_root;
 pub use validator::parse_single_root_words;
+pub use validator::validate_imgd_structure;
+pub use validator::validate_imgd_structure_with_options;
 pub use validator::validate_meas_item;
 pub use validator::validate_pkey_item;
 pub use validator::validate_sigc_structure;
@@ -338,14 +342,23 @@ mod tests {
     use crypto_tlv::MlDsa44Signature;
     use crypto_tlv::P256PublicMaterial;
     use crypto_tlv::P256Signature;
+    use crypto_tlv::P384PublicMaterial;
     use crypto_tlv::PublicKey;
     use crypto_tlv::Sha2_256Digest;
     use crypto_tlv::Signature;
     use crypto_tlv::SignatureContainer;
+    use identity_tlv::ImageFamily;
+    use identity_tlv::ImageVendor;
+    use imgdesc_tlv::ImageDescriptor;
+    use imgdesc_tlv::ImageDescriptorExt;
     use imgdesc_tlv::ImageDomain;
+    use imgdesc_tlv::ImageVersion;
     use imgdesc_tlv::Measurement;
     use imgdesc_tlv::PayloadVersion;
     use imgdesc_tlv::Region;
+    use imgdesc_tlv::RegionFlags;
+    use imgdesc_tlv::TargetWatchdog;
+    use imgdesc_tlv::Timestamp;
     use openprot_tlv::TlvAny;
     use openprot_tlv::TlvBuilder;
     use openprot_tlv::TlvData;
@@ -676,5 +689,450 @@ mod tests {
             parse_and_validate_sigc(order_bytes).err(),
             Some(ValidationError::MalformedSignatureContainer)
         );
+    }
+
+    #[test]
+    fn test_persistent_measured_region_rejected() {
+        let mut buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        b.add_in::<PayloadVersion, _>(|vers, _| {
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            Ok(())
+        })
+        .unwrap();
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"NVRAM\0\0\0",
+            offset: 0x0000,
+            size: 0x1000,
+            measurement_group: 1,
+            version: 1,
+            flags: RegionFlags::new().with_persistent(true).with_measure(true),
+        };
+        *b.add::<Region>().unwrap() = Region {
+            name: *b"IMGDESC\0",
+            offset: 0x1_0000,
+            size: 0x1000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new(),
+        };
+        let bytes = b.finish().into_bytes(&buf).unwrap();
+        let data = TlvData::overlay_bytes(bytes).unwrap();
+        let item = data.iter::<ImageDescriptor>().next().unwrap();
+        assert_eq!(
+            validate_imgd_structure(&item, None, None, None),
+            Err(ValidationError::PersistentRegionCannotBeMeasured { index: 0 })
+        );
+    }
+
+    #[test]
+    fn test_sub_img_descriptor_rejected_by_default_and_persistent_descriptor_rejected() {
+        // SubImgDescriptor must be rejected by default() and earlgrey(), and accepted
+        // only when allow_sub_image_descriptor = true.
+        let mut sub_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut sub_buf).unwrap();
+        imgd.identifier = *SUB_IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        b.add_in::<PayloadVersion, _>(|vers, vb| {
+            vers.security_version = 1;
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            vers.image_timestamp = Timestamp { lo: 1, hi: 0 };
+            let _ = vb.add_with_ext::<ImageVersion>(b"1.0.0")?;
+            Ok(())
+        })
+        .unwrap();
+        b.add_in::<Region, _>(|r, _| {
+            r.name = *b"SUBDESC\0";
+            r.offset = 0x1_0000;
+            r.size = 0x1_0000;
+            r.measurement_group = 0;
+            r.version = 1;
+            r.flags = RegionFlags::new();
+            Ok(())
+        })
+        .unwrap();
+        let sub_bytes = b.finish().into_bytes(&sub_buf).unwrap();
+
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                sub_bytes,
+                &ValidationOptions::default().with_offsets(Some(0x1_0000), None),
+                None,
+            )
+            .err(),
+            Some(ValidationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                sub_bytes,
+                &ValidationOptions::earlgrey().with_offsets(Some(0x1_0000), None),
+                None,
+            )
+            .err(),
+            Some(ValidationError::InvalidIdentifier)
+        );
+        let allow_sub = ValidationOptions {
+            allow_sub_image_descriptor: true,
+            ..ValidationOptions::default().with_offsets(Some(0x1_0000), None)
+        };
+        assert!(parse_and_validate_imgd_with_options(sub_bytes, &allow_sub, None).is_ok());
+
+        // Descriptor-covering region must not have persistent = true.
+        let mut pers_buf = [0u32; 256];
+        let (imgd, mut pb) = TlvBuilder::new::<ImageDescriptor>(&mut pers_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        pb.add_in::<PayloadVersion, _>(|vers, vb| {
+            vers.security_version = 1;
+            vers.image_vendor = ImageVendor {
+                name: *b"GOOGLE\0\0",
+            };
+            vers.image_family = ImageFamily {
+                name: *b"FAM1\0\0\0\0",
+            };
+            vers.image_domain = ImageDomain::PROD;
+            vers.image_timestamp = Timestamp { lo: 1, hi: 0 };
+            let _ = vb.add_with_ext::<ImageVersion>(b"1.0.0")?;
+            Ok(())
+        })
+        .unwrap();
+        pb.add_in::<Region, _>(|r, _| {
+            r.name = *b"DESC\0\0\0\0";
+            r.offset = 0x1_0000;
+            r.size = 0x1_0000;
+            r.measurement_group = 0;
+            r.version = 1;
+            r.flags = RegionFlags::new().with_persistent(true);
+            Ok(())
+        })
+        .unwrap();
+        let pers_bytes = pb.finish().into_bytes(&pers_buf).unwrap();
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                pers_bytes,
+                &ValidationOptions::earlgrey().with_offsets(Some(0x1_0000), None),
+                None,
+            )
+            .err(),
+            Some(ValidationError::DescriptorRegionMissingOrInvalid)
+        );
+    }
+
+    #[test]
+    fn test_target_watchdog_twch_validation() {
+        let opts = ValidationOptions::for_flash(0x1_0000, 0x4_0000);
+        let twch_sample = TargetWatchdog {
+            initial_delay_seconds: 10,
+            watchdog_timeout_seconds: 30,
+            hold_in_reset_microseconds: 5000,
+            disarm_after_seconds: 120,
+        };
+
+        let add_vers = |b: &mut TlvBuilder<'_>| {
+            b.add_in::<PayloadVersion, _>(|vers, _| {
+                vers.security_version = 1;
+                vers.image_vendor = ImageVendor {
+                    name: *b"GOOGLE\0\0",
+                };
+                vers.image_family = ImageFamily {
+                    name: *b"FAM1\0\0\0\0",
+                };
+                vers.image_domain = ImageDomain::PROD;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let desc_reg = Region {
+            name: *b"IMGDESC\0",
+            offset: 0x1_0000,
+            size: 0x1_0000,
+            measurement_group: 0,
+            version: 1,
+            flags: RegionFlags::new().with_write_protect(true),
+        };
+        let meas_reg = Region {
+            name: *b"RO_BOOT\0",
+            offset: 0x0000,
+            size: 0x1_0000,
+            measurement_group: 1,
+            version: 1,
+            flags: RegionFlags::new().with_measure(true),
+        };
+
+        // 1a. Valid IMGD with VERS -> REGN -> TWCH (optional MEAS/PKEY omitted):
+        let mut buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = desc_reg;
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        let valid_bytes = b.finish().into_bytes(&buf).unwrap();
+        let parsed = parse_and_validate_imgd_with_options(valid_bytes, &opts, None).unwrap();
+        assert_eq!(*parsed.target_watchdog().unwrap().data, twch_sample);
+
+        // 1b. Valid IMGD with full canonical order VERS -> REGN -> MEAS -> PKEY -> TWCH:
+        let mut full_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut full_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = meas_reg;
+        *b.add::<Region>().unwrap() = desc_reg;
+        b.add_in::<Measurement, _>(|m, mb| {
+            m.measurement_group = 1;
+            let _ = mb.add::<Sha2_256Digest>()?;
+            Ok(())
+        })
+        .unwrap();
+        b.add_in::<PublicKey, _>(|pk, pb| {
+            pk.key_domain = KeyDomain::PAYLOAD_PROD;
+            let _ = pb.add::<P384PublicMaterial>()?;
+            Ok(())
+        })
+        .unwrap();
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        let full_bytes = b.finish().into_bytes(&full_buf).unwrap();
+        let parsed_full = parse_and_validate_imgd_with_options(full_bytes, &opts, None).unwrap();
+        assert_eq!(*parsed_full.target_watchdog().unwrap().data, twch_sample);
+
+        // 2. Duplicate TWCH rejected with MalformedTlvStream:
+        let mut dup_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut dup_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = desc_reg;
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        let dup_bytes = b.finish().into_bytes(&dup_buf).unwrap();
+        assert_eq!(
+            parse_and_validate_imgd_with_options(dup_bytes, &opts, None).err(),
+            Some(ValidationError::MalformedTlvStream)
+        );
+
+        // 2b. Interleaved TWCH -> UNKN -> TWCH rejected with OutOfOrderOrInterleavedSubTlv:
+        let mut inter_twch = [0u32; 256];
+        let valid_w = valid_bytes.len() / 4;
+        inter_twch[..valid_w].copy_from_slice(&buf[..valid_w]);
+        inter_twch[valid_w] = u32::from_le_bytes(*b"UNKN");
+        inter_twch[valid_w + 1] = 1;
+        inter_twch[valid_w + 3] = TargetWatchdog::TAG;
+        inter_twch[valid_w + 4] = 4;
+        inter_twch[1] += 9;
+        assert_eq!(
+            parse_and_validate_imgd_with_options(inter_twch[..valid_w + 9].as_bytes(), &opts, None)
+                .err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // 3. Out-of-order TWCH before PKEY, MEAS, REGN, and VERS rejected:
+        // 3a. TWCH before PKEY:
+        let mut oo_pkey = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut oo_pkey).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = desc_reg;
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        b.add_in::<PublicKey, _>(|pk, pb| {
+            pk.key_domain = KeyDomain::PAYLOAD_PROD;
+            let _ = pb.add::<P384PublicMaterial>()?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                b.finish().into_bytes(&oo_pkey).unwrap(),
+                &opts,
+                None
+            )
+            .err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // 3b. TWCH before MEAS:
+        let mut oo_meas = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut oo_meas).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = meas_reg;
+        *b.add::<Region>().unwrap() = desc_reg;
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        b.add_in::<Measurement, _>(|m, mb| {
+            m.measurement_group = 1;
+            let _ = mb.add::<Sha2_256Digest>()?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                b.finish().into_bytes(&oo_meas).unwrap(),
+                &opts,
+                None
+            )
+            .err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // 3c. TWCH before REGN:
+        let mut oo_regn = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut oo_regn).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        *b.add::<Region>().unwrap() = desc_reg;
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                b.finish().into_bytes(&oo_regn).unwrap(),
+                &opts,
+                None
+            )
+            .err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // 3d. TWCH before VERS:
+        let mut oo_vers = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut oo_vers).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        *b.add::<TargetWatchdog>().unwrap() = twch_sample;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = desc_reg;
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                b.finish().into_bytes(&oo_vers).unwrap(),
+                &opts,
+                None
+            )
+            .err(),
+            Some(ValidationError::OutOfOrderOrInterleavedSubTlv)
+        );
+
+        // 4. Malformed and padded TWCH leaves rejected:
+        let mut base_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut base_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = desc_reg;
+        let base_words = b.finish().into_bytes(&base_buf).unwrap().len() / 4;
+
+        // 4a. Forward-compatible TWCH with trailing extension words accepted (zero or padded):
+        for (hdr_word1, extra_word) in [(5u32, 0x1234_5678u32), (0x0100_0005u32, 0x0012_3456u32)] {
+            let mut raw = [0u32; 256];
+            raw[..base_words].copy_from_slice(&base_buf[..base_words]);
+            raw[base_words] = TargetWatchdog::TAG;
+            raw[base_words + 1] = hdr_word1;
+            raw[base_words + 2] = twch_sample.initial_delay_seconds;
+            raw[base_words + 3] = twch_sample.watchdog_timeout_seconds;
+            raw[base_words + 4] = twch_sample.hold_in_reset_microseconds;
+            raw[base_words + 5] = twch_sample.disarm_after_seconds;
+            raw[base_words + 6] = extra_word;
+            let added = 7usize;
+            raw[1] += added as u32;
+            let total = base_words + added;
+            let parsed_ext =
+                parse_and_validate_imgd_with_options(raw[..total].as_bytes(), &opts, None).unwrap();
+            assert_eq!(*parsed_ext.target_watchdog().unwrap().data, twch_sample);
+        }
+
+        // 4b. Truncated, exact-length padded, reserved-bit, and non-zero-padded TWCH rejected:
+        for (hdr_word1, payload_words, extra_word, expected_err) in [
+            (3u32, 3usize, 0u32, ValidationError::MalformedTlvStream),
+            (
+                0x0100_0004u32,
+                4usize,
+                0u32,
+                ValidationError::NonZeroReservedOrFlags,
+            ),
+            (
+                0x0001_0004u32,
+                4usize,
+                0u32,
+                ValidationError::NonZeroReservedOrFlags,
+            ),
+            (
+                0x0100_0005u32,
+                5usize,
+                0xFF00_0000u32,
+                ValidationError::NonZeroPaddingBytes,
+            ),
+        ] {
+            let mut raw = [0u32; 256];
+            raw[..base_words].copy_from_slice(&base_buf[..base_words]);
+            raw[base_words] = TargetWatchdog::TAG;
+            raw[base_words + 1] = hdr_word1;
+            if payload_words == 5 {
+                raw[base_words + 6] = extra_word;
+            }
+            let added = 2 + payload_words;
+            raw[1] += added as u32;
+            let total = base_words + added;
+            assert_eq!(
+                parse_and_validate_imgd_with_options(raw[..total].as_bytes(), &opts, None).err(),
+                Some(expected_err)
+            );
+        }
+
+        // 5. watchdog_timeout_seconds == 0 rejected with InvalidTargetWatchdog;
+        //    watchdog_timeout_seconds == 1 (with disarm_after_seconds == 0) accepted:
+        let mut zero_timeout_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut zero_timeout_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = desc_reg;
+        *b.add::<TargetWatchdog>().unwrap() = TargetWatchdog {
+            watchdog_timeout_seconds: 0,
+            ..twch_sample
+        };
+        assert_eq!(
+            parse_and_validate_imgd_with_options(
+                b.finish().into_bytes(&zero_timeout_buf).unwrap(),
+                &opts,
+                None
+            )
+            .err(),
+            Some(ValidationError::InvalidTargetWatchdog)
+        );
+
+        let min_twch = TargetWatchdog {
+            initial_delay_seconds: 0,
+            watchdog_timeout_seconds: 1,
+            hold_in_reset_microseconds: 0,
+            disarm_after_seconds: 0,
+        };
+        let mut min_timeout_buf = [0u32; 256];
+        let (imgd, mut b) = TlvBuilder::new::<ImageDescriptor>(&mut min_timeout_buf).unwrap();
+        imgd.identifier = *IMG_DESCRIPTOR_MAGIC;
+        imgd.descriptor_offset = 0x1_0000;
+        add_vers(&mut b);
+        *b.add::<Region>().unwrap() = desc_reg;
+        *b.add::<TargetWatchdog>().unwrap() = min_twch;
+        let parsed_min = parse_and_validate_imgd_with_options(
+            b.finish().into_bytes(&min_timeout_buf).unwrap(),
+            &opts,
+            None,
+        )
+        .unwrap();
+        assert_eq!(*parsed_min.target_watchdog().unwrap().data, min_twch);
     }
 }
