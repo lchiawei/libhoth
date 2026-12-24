@@ -21,6 +21,8 @@ pub(crate) mod verifier;
 
 pub use builder::ImgDescSignAlg;
 pub use builder::LocalSoftwareSigner;
+pub use builder::SignedImgDesc;
+pub use builder::SignedImgDescBuilder;
 pub use builder::SignerError;
 pub use builder::UnsignedImgDesc;
 pub use builder::build_detached_sigc_proto;

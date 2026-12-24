@@ -40,23 +40,35 @@ use crate::imgdesc::config::PublicKeyConfig;
 use crate::imgdesc::config::SignatureContainerConfig;
 use crate::imgdesc::config::SignatureDataConfig;
 use crate::imgdesc::config::parse_key_domain;
+use crate::imgdesc::verifier::HostCrypto;
 use crate::imgdesc::verifier::stream_validate_standalone_imgc;
 use crate::imgdesc::with_aligned_tlv_bytes;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
+use alloc::vec;
 use alloc::vec::Vec;
 use openprot_imgdesc::DescriptorSigner;
 use openprot_imgdesc::HashAlgorithm;
 use openprot_imgdesc::ValidationOptions;
+use openprot_imgdesc::parse_and_validate_sigc;
 use openprot_imgdesc::parse_single_root;
 use openprot_imgdesc::validate_imgd_structure_with_options;
+use openprot_imgdesc::verify_imgd_sigc_with_domain;
+use openprot_tlv::TlvAny;
+use openprot_tlv::TlvBuilder;
 use openprot_tlv::TlvData;
+use openprot_tlv::TlvHeader;
 use openprot_tlv::TlvObject;
 use openprot_tlv::TlvQuery;
+use proto::imgdesc::ImageDescriptorContainerExt;
 use proto::imgdesc::ImageDescriptorExt;
 use std::path::Path;
 use zerocopy::IntoBytes;
+
+/// Maximum total `IMGC` container size representable by a 16-bit TLV `word_len`
+/// (`(2 + 65535) * 4 = 262,148` bytes).
+pub const MAX_IMGC_SIZE_BYTES: usize = (2 + u16::MAX as usize) * size_of::<u32>();
 
 /// Supported signing and attachment algorithms for `tlvtool imgdesc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -680,6 +692,50 @@ impl DescriptorSigner for LocalSoftwareSigner {
     }
 }
 
+/// A validated signed `ImageDescriptorContainer` (`IMGC`) wire image (stored 4-byte aligned).
+#[derive(Debug, Clone)]
+pub struct SignedImgDesc {
+    tlv_words: Vec<u32>,
+    unsigned_size: usize,
+    imgd_digest: [u8; 32],
+    imgd_sha384: [u8; 48],
+    descriptor_offset: u32,
+}
+
+impl SignedImgDesc {
+    pub fn as_words(&self) -> &[u32] {
+        &self.tlv_words
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.tlv_words.as_bytes()
+    }
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        self.tlv_words.as_bytes().to_vec()
+    }
+
+    pub fn unsigned_size(&self) -> usize {
+        self.unsigned_size
+    }
+
+    pub fn signed_size(&self) -> usize {
+        self.tlv_words.as_bytes().len()
+    }
+
+    pub fn imgd_digest(&self) -> &[u8; 32] {
+        &self.imgd_digest
+    }
+
+    pub fn imgd_sha384(&self) -> &[u8; 48] {
+        &self.imgd_sha384
+    }
+
+    pub fn descriptor_offset(&self) -> u32 {
+        self.descriptor_offset
+    }
+}
+
 /// Builds a `SignatureContainer` (`SIGC`) proto from detached public key(s) and signature(s):
 /// - Both `(ec_pub, ec_sig)` (P-384) and `(mldsa_pub, mldsa_sig)` -> `M4P3` (`HybridP384MlDsa44`)
 /// - Only `(mldsa_pub, mldsa_sig)` -> `ML44` (`MlDsa44`)
@@ -811,6 +867,273 @@ pub fn build_detached_sigc_proto_for_alg(
         mldsa_pub_bytes,
         mldsa_sig_bytes,
     )
+}
+
+/// Wraps a frozen `UnsignedImgDesc` (and any existing `SIGC`s and forward-compatible
+/// unknown child TLVs if the input was already an `IMGC`) plus one or more new
+/// `SignatureContainer` (`SIGC`) items into an `ImageDescriptorContainer` (`IMGC`)
+/// using `TlvBuilder::add_copy`.
+pub struct SignedImgDescBuilder {
+    unsigned: UnsignedImgDesc,
+    existing_children_words: Vec<Vec<u32>>,
+    existing_sigc_count: usize,
+    new_signatures: Vec<crypto_rust_proto::SignatureContainer>,
+    skip_signature_verification: bool,
+    allow_sub_image_descriptor: bool,
+}
+
+impl SignedImgDescBuilder {
+    pub fn new(unsigned: UnsignedImgDesc) -> Self {
+        Self {
+            unsigned,
+            existing_children_words: Vec::new(),
+            existing_sigc_count: 0,
+            new_signatures: Vec::new(),
+            skip_signature_verification: false,
+            allow_sub_image_descriptor: false,
+        }
+    }
+
+    /// Loads either an unsigned `IMGD` or an existing signed `IMGC` (preserving its
+    /// existing `SIGC`s and any forward-compatible unknown `IMGC` child TLVs verbatim)
+    /// using [`ValidationOptions::permissive`].
+    ///
+    /// Note: [`build`](Self::build) validates the final `IMGC` with strict
+    /// [`ValidationOptions::default`] (rejecting `"SubImgDescriptor"` unless
+    /// [`allow_sub_image_descriptor`](Self::allow_sub_image_descriptor) or
+    /// [`build_with_options`](Self::build_with_options) is used).
+    pub fn from_bytes(bytes: &[u8]) -> ImgDescResult<Self> {
+        Self::from_bytes_with_options(bytes, &ValidationOptions::permissive())
+    }
+
+    /// Loads either an unsigned `IMGD` or an existing signed `IMGC` validated against
+    /// `options`, preserving existing `SIGC`s and unknown `IMGC` child TLVs verbatim.
+    pub fn from_bytes_with_options(
+        bytes: &[u8],
+        options: &ValidationOptions,
+    ) -> ImgDescResult<Self> {
+        with_aligned_tlv_bytes(bytes, |aligned| {
+            let unsigned = UnsignedImgDesc::from_bytes_with_options(aligned, options)?;
+            let mut existing_children_words = Vec::new();
+            let mut existing_sigc_count = 0usize;
+            if let Ok(data) = TlvData::overlay_bytes(aligned)
+                && let Some(imgc) = data
+                    .iter::<proto::imgdesc::ImageDescriptorContainer>()
+                    .next()
+            {
+                for child in TlvData::overlay(imgc.extra).iter::<TlvAny>() {
+                    if child.container.header.tag == proto::imgdesc::ImageDescriptor::TAG {
+                        continue;
+                    }
+                    if child.container.header.tag == proto::crypto::SignatureContainer::TAG {
+                        existing_sigc_count += 1;
+                    }
+                    existing_children_words.push(child.container.as_words().to_vec());
+                }
+            }
+            Ok(Self {
+                unsigned,
+                existing_children_words,
+                existing_sigc_count,
+                new_signatures: Vec::new(),
+                skip_signature_verification: false,
+                allow_sub_image_descriptor: false,
+            })
+        })
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> ImgDescResult<Self> {
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn unsigned(&self) -> &UnsignedImgDesc {
+        &self.unsigned
+    }
+
+    /// Opt out of cryptographic verification and key-domain checking of attached `SIGC`s
+    /// during [`build`](Self::build) / [`build_with_options`](Self::build_with_options).
+    pub fn skip_signature_verification(mut self, skip: bool) -> Self {
+        self.skip_signature_verification = skip;
+        self
+    }
+
+    /// Opt into accepting subordinate `"SubImgDescriptor"` identifiers in [`build`](Self::build).
+    pub fn allow_sub_image_descriptor(mut self, allow: bool) -> Self {
+        self.allow_sub_image_descriptor = allow;
+        self
+    }
+
+    pub fn add_signature_container(mut self, sigc: crypto_rust_proto::SignatureContainer) -> Self {
+        self.new_signatures.push(sigc);
+        self
+    }
+
+    pub fn add_raw_sigc_bytes(mut self, sigc_bytes: &[u8]) -> ImgDescResult<Self> {
+        let words = with_aligned_tlv_bytes(sigc_bytes, |aligned| {
+            let sigc = parse_and_validate_sigc(aligned).map_err(ImgDescError::Validation)?;
+            Ok(sigc.container.as_words().to_vec())
+        })?;
+        self.existing_children_words.push(words);
+        self.existing_sigc_count += 1;
+        Ok(self)
+    }
+
+    /// Signs the frozen `UnsignedImgDesc` using `signer` (`DescriptorSigner::sign_descriptor`)
+    /// and attaches the resulting `SIGC` container.
+    pub fn add_signature_with_signer<S>(self, signer: &S) -> ImgDescResult<Self>
+    where
+        S: DescriptorSigner + ?Sized,
+        S::Error: core::fmt::Debug,
+    {
+        let mut sigc_buf = vec![0u8; MAX_IMGC_SIZE_BYTES];
+        let len = signer
+            .sign_descriptor(self.unsigned.as_bytes(), &mut sigc_buf)
+            .map_err(|e| SignerError::SigningFailed(format!("{e:?}")))?;
+        let sigc_bytes = sigc_buf.get(..len).ok_or_else(|| {
+            SignerError::SigningFailed(
+                "DescriptorSigner returned byte length exceeding output buffer".to_string(),
+            )
+        })?;
+        self.add_raw_sigc_bytes(sigc_bytes)
+    }
+
+    /// Builds and validates the `IMGC` using strict [`ValidationOptions::default`]
+    /// (64 KiB descriptor/write-protect alignment, 4 KiB region alignment, ASCII names,
+    /// and primary-only `"ImageDescriptor\0"` unless
+    /// [`allow_sub_image_descriptor`](Self::allow_sub_image_descriptor) was enabled).
+    ///
+    /// Use [`build_with_options`](Self::build_with_options) for custom alignments or
+    /// non-ASCII names.
+    pub fn build(self) -> ImgDescResult<SignedImgDesc> {
+        let mut opts = ValidationOptions::default()
+            .with_offsets(Some(self.unsigned.descriptor_offset()), None);
+        opts.allow_sub_image_descriptor = self.allow_sub_image_descriptor;
+        self.build_with_options(&opts)
+    }
+
+    pub fn build_with_options(self, options: &ValidationOptions) -> ImgDescResult<SignedImgDesc> {
+        let mut child_words = self.existing_children_words;
+        let total_sigc_count = self.existing_sigc_count + self.new_signatures.len();
+        for sigc_proto in &self.new_signatures {
+            let encoded = openprot_tlv_proto_conv::message_to_tlv(
+                imgdesc_descriptor::descriptor_set(),
+                sigc_proto,
+            )
+            .map_err(|e| {
+                ImgDescError::Protobuf(format!(
+                    "Failed to convert SignatureContainer to TLV wire format: {e}"
+                ))
+            })?;
+            child_words.push(encoded);
+        }
+
+        if total_sigc_count == 0 {
+            return Err(ImgDescError::InvalidConfig(
+                "At least one SignatureContainer (SIGC) must be present to build an IMGC"
+                    .to_string(),
+            ));
+        }
+
+        let unsigned_bytes = self.unsigned.as_bytes();
+        let unsigned_size = unsigned_bytes.len();
+        let unsigned_data = TlvData::overlay(self.unsigned.as_words());
+        let imgd_item = unsigned_data
+            .iter::<proto::imgdesc::ImageDescriptor>()
+            .next()
+            .ok_or_else(|| {
+                ImgDescError::Tlv("Unsigned IMGD is missing its 'IMGD' root container".to_string())
+            })?;
+
+        let mut children_total_bytes: usize = 0;
+        for w in &child_words {
+            let entry_bytes = w
+                .len()
+                .checked_mul(size_of::<u32>())
+                .ok_or_else(|| ImgDescError::Tlv("IMGC child byte length overflow".to_string()))?;
+            children_total_bytes =
+                children_total_bytes
+                    .checked_add(entry_bytes)
+                    .ok_or_else(|| {
+                        ImgDescError::Tlv("Total IMGC children byte length overflow".to_string())
+                    })?;
+        }
+        let total_size = size_of::<TlvHeader>()
+            .checked_add(unsigned_size)
+            .and_then(|s| s.checked_add(children_total_bytes))
+            .ok_or_else(|| ImgDescError::Tlv("Total IMGC byte length overflow".to_string()))?;
+        if total_size > MAX_IMGC_SIZE_BYTES {
+            return Err(ImgDescError::Tlv(format!(
+                "Signed IMGC size ({total_size} bytes) exceeds maximum limit ({MAX_IMGC_SIZE_BYTES} bytes)"
+            )));
+        }
+
+        let mut buf = vec![0u32; total_size.div_ceil(4)];
+        let (_, mut imgc) = TlvBuilder::new::<proto::imgdesc::ImageDescriptorContainer>(&mut buf)
+            .map_err(|_| {
+            ImgDescError::Tlv("Failed to initialize IMGC TlvBuilder".to_string())
+        })?;
+
+        imgc.add_copy(&imgd_item)
+            .map_err(|_| ImgDescError::Tlv("Failed to copy IMGD into IMGC".to_string()))?;
+
+        for words in &child_words {
+            let child_data = TlvData::overlay(words);
+            let child_item = child_data.iter::<TlvAny>().next().ok_or_else(|| {
+                ImgDescError::Tlv("Encoded IMGC child is missing TLV header".to_string())
+            })?;
+            imgc.add_copy(&child_item)
+                .map_err(|_| ImgDescError::Tlv("Failed to copy child TLV into IMGC".to_string()))?;
+        }
+
+        let tlv_words = imgc
+            .finish()
+            .into_words(&buf)
+            .map_err(|_| ImgDescError::Tlv("Failed to finalize IMGC TlvBuilder".to_string()))?
+            .to_vec();
+        let tlv_bytes = tlv_words.as_bytes();
+
+        // Verify that the embedded IMGD inside IMGC is 100% byte-identical to `self.unsigned`.
+        let embedded =
+            tlv_bytes.get(size_of::<TlvHeader>()..size_of::<TlvHeader>() + unsigned_size);
+        if embedded != Some(unsigned_bytes) {
+            return Err(ImgDescError::Tlv(
+                "Embedded IMGD inside IMGC is not byte-identical to the unsigned IMGD".to_string(),
+            ));
+        }
+
+        stream_validate_standalone_imgc(tlv_bytes, options).map_err(ImgDescError::Validation)?;
+
+        if !self.skip_signature_verification {
+            let imgc_data = TlvData::overlay(&tlv_words);
+            let built_imgc = imgc_data
+                .iter::<proto::imgdesc::ImageDescriptorContainer>()
+                .next()
+                .ok_or_else(|| {
+                    ImgDescError::Tlv("Built IMGC is missing root header".to_string())
+                })?;
+            let built_imgd = built_imgc
+                .descriptor()
+                .ok_or_else(|| ImgDescError::Tlv("Built IMGC is missing inner IMGD".to_string()))?;
+            for sigc in built_imgc.signature() {
+                verify_imgd_sigc_with_domain(
+                    &HostCrypto,
+                    &built_imgd,
+                    &sigc,
+                    options.expected_key_domain,
+                )
+                .map_err(ImgDescError::SignatureVerificationFailed)?;
+            }
+        }
+
+        Ok(SignedImgDesc {
+            tlv_words,
+            unsigned_size,
+            imgd_digest: *self.unsigned.imgd_digest(),
+            imgd_sha384: *self.unsigned.imgd_sha384(),
+            descriptor_offset: self.unsigned.descriptor_offset(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1116,12 +1439,96 @@ mod tests {
             Some(&mldsa_sig),
         )
         .unwrap();
-        let sigc_words = openprot_tlv_proto_conv::message_to_tlv(
-            imgdesc_descriptor::descriptor_set(),
-            &detached_m4p3,
+        let ml44_signer = LocalSoftwareSigner::from_key_bytes(
+            crypto_rust_proto::KeyDomain::PayloadProd,
+            None,
+            Some(&mldsa_seed),
         )
         .unwrap();
-        let sigc_item = parse_and_validate_sigc(sigc_words.as_bytes()).unwrap();
-        verify_imgd_sigc_with_crypto(&HostCrypto, &imgd_item, &sigc_item).unwrap();
+        let raw_sigc = ml44_signer.sign_to_sigc_bytes(unsigned.as_bytes()).unwrap();
+        let mut unaligned_sigc = vec![0x5Au8];
+        unaligned_sigc.extend_from_slice(&raw_sigc);
+        let signed = SignedImgDescBuilder::from_bytes(&unaligned_imgd[1..])
+            .unwrap()
+            .add_signature_container(detached_m4p3)
+            .add_raw_sigc_bytes(&unaligned_sigc[1..])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(signed.unsigned_size(), unsigned.as_bytes().len());
+        assert_eq!(signed.imgd_digest(), unsigned.imgd_digest());
+        assert_eq!(signed.imgd_sha384(), unsigned.imgd_sha384());
+        assert_eq!(signed.descriptor_offset(), unsigned.descriptor_offset());
+
+        // `build_with_options` must honor `options.expected_key_domain`:
+        let wrong_domain_opts = ValidationOptions::default()
+            .with_expected_key_domain(Some(proto::crypto::KeyDomain::BIOS_PROD));
+        let err = SignedImgDescBuilder::new(unsigned.clone())
+            .add_raw_sigc_bytes(&raw_sigc)
+            .unwrap()
+            .build_with_options(&wrong_domain_opts)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImgDescError::SignatureVerificationFailed(
+                    openprot_imgdesc::ValidationError::KeyDomainMismatch
+                )
+            ),
+            "expected KeyDomainMismatch for BIOS_PROD filter on PAYLOAD_PROD SIGC, got {err:?}"
+        );
+        let right_domain_opts = ValidationOptions::default()
+            .with_expected_key_domain(Some(proto::crypto::KeyDomain::PAYLOAD_PROD));
+        assert!(
+            SignedImgDescBuilder::new(unsigned)
+                .add_raw_sigc_bytes(&raw_sigc)
+                .unwrap()
+                .build_with_options(&right_domain_opts)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_signed_builder_requires_explicit_sub_img_opt_in() {
+        use openprot_imgdesc::SUB_IMG_DESCRIPTOR_MAGIC;
+        let mut buf = vec![0u32; 256];
+        let (imgd_data, mut imgd) =
+            TlvBuilder::new::<proto::imgdesc::ImageDescriptor>(&mut buf).unwrap();
+        imgd_data.identifier = *SUB_IMG_DESCRIPTOR_MAGIC;
+        imgd_data.descriptor_offset = 0x0000_1004;
+        let vers = imgd.add::<proto::imgdesc::PayloadVersion>().unwrap();
+        vers.security_version = 1;
+        vers.image_vendor.name = *b"GOOGLE\0\0";
+        vers.image_family.name = *b"SUBFAM\0\0";
+        vers.image_domain = proto::imgdesc::ImageDomain::PROD;
+        let reg = imgd.add::<proto::imgdesc::Region>().unwrap();
+        reg.name = *b"SUB_DESC";
+        reg.offset = 0x0000_1000;
+        reg.size = 0x0000_2000;
+        reg.version = 1;
+        let raw_sub = imgd.finish().into_bytes(&buf).unwrap().to_vec();
+        let unsigned = UnsignedImgDesc::from_bytes(&raw_sub).unwrap();
+        let signer = LocalSoftwareSigner::from_key_bytes(
+            crypto_rust_proto::KeyDomain::PayloadProd,
+            None,
+            Some(&[0x55u8; 32]),
+        )
+        .unwrap();
+
+        assert!(
+            SignedImgDescBuilder::new(unsigned.clone())
+                .add_signature_with_signer(&signer)
+                .unwrap()
+                .build()
+                .is_err()
+        );
+        assert!(
+            SignedImgDescBuilder::new(unsigned)
+                .allow_sub_image_descriptor(true)
+                .add_signature_with_signer(&signer)
+                .unwrap()
+                .build()
+                .is_ok()
+        );
     }
 }
